@@ -1,10 +1,13 @@
 import {
   AchievementDef,
   BiomeDef,
+  BountyState,
   DailyRewardDef,
+  KillerCategory,
   LabDef,
   SaveData,
   SuperWeaponDef,
+  TacticalPerkDef,
   UpgradeDef,
   WorkshopDef,
 } from '../types/game';
@@ -396,47 +399,105 @@ export const WORKSHOP_UPGRADES: WorkshopDef[] = [
   },
 ];
 
+export const TACTICAL_PERKS: TacticalPerkDef[] = [
+  { id: 'perk_dmg', name: 'Overpressure Shells', effect: '+28% Cannon Damage', iconIndex: 0, stat: 'damage', bonus: 0.28 },
+  { id: 'perk_fr', name: 'Autoloader Surge', effect: '+22% Fire Rate', iconIndex: 1, stat: 'fire_rate', bonus: 0.22 },
+  { id: 'perk_crit', name: 'Precision Optics', effect: '+40% Crit Damage', iconIndex: 2, stat: 'crit_dmg', bonus: 0.40 },
+  { id: 'perk_kb', name: 'Kinetic Wall', effect: '+45% Knockback Force', iconIndex: 9, stat: 'knockback', bonus: 0.45 },
+  { id: 'perk_sh', name: 'Aegis Surge', effect: '+55% Shield Capacity', iconIndex: 8, stat: 'shield_regen', bonus: 0.55 },
+  { id: 'perk_cash', name: 'Salvage Surge', effect: '+35% Cash per Kill', iconIndex: 12, stat: 'cash_kill', bonus: 0.35 },
+  { id: 'perk_bounce', name: 'Arc Ricochet', effect: '+20% Bounce Chance', iconIndex: 4, stat: 'bounce', bonus: 20 },
+  { id: 'perk_boss', name: 'Titan Breaker', effect: '+45% Boss Damage', iconIndex: 3, stat: 'boss_dmg', bonus: 0.45 },
+];
+
+export function createBountyForIndex(index: number): BountyState {
+  const tierScale = 1 + Math.floor(index / 5) * 0.45;
+  const templates: Array<{ kind: BountyState['kind']; title: (t: number) => string; baseTarget: number; baseCoins: number; bp: number }> = [
+    { kind: 'kills', title: (t) => `Destroy ${t} Hostiles`, baseTarget: 25, baseCoins: 35, bp: 0 },
+    { kind: 'crits', title: (t) => `Land ${t} Critical Hits`, baseTarget: 18, baseCoins: 45, bp: 0 },
+    { kind: 'upgrades', title: (t) => `Buy ${t} Upgrades`, baseTarget: 8, baseCoins: 40, bp: 0 },
+    { kind: 'waves', title: (t) => `Clear ${t} Waves`, baseTarget: 4, baseCoins: 60, bp: 1 },
+    { kind: 'pods', title: (t) => `Tap ${t} Supply Pod${t > 1 ? 's' : ''}`, baseTarget: 1, baseCoins: 55, bp: 1 },
+  ];
+  const tpl = templates[index % templates.length];
+  const target = tpl.kind === 'pods' ? Math.min(3, 1 + Math.floor(index / 10)) : Math.round(tpl.baseTarget * tierScale);
+  return {
+    index,
+    kind: tpl.kind,
+    title: tpl.title(target),
+    progress: 0,
+    target,
+    rewardCoins: Math.round(tpl.baseCoins * tierScale),
+    rewardBlueprints: tpl.bp,
+  };
+}
+
+export function getPostMortemHint(cat: KillerCategory): string {
+  switch (cat) {
+    case 'swarm':
+      return 'Fast swarm overwhelmed core → Upgrade Kinetic Impact or Multi-Shot.';
+    case 'boss':
+      return 'Heavy Mega Boss burst → Boost Shield Matrix, Armor & time Super Weapons on Exposed phase.';
+    case 'artillery':
+      return 'Long-range Siege shells → Expand Radar Range & Shield Matrix.';
+    default:
+      return 'Heavy armored push → Raise Cannon Power & Crit Factor in Workshop.';
+  }
+}
+
 export const LAB_RESEARCHES: LabDef[] = [
   {
     id: 'game_speed',
     name: 'Chrono Accelerator',
-    description: 'Unlocks higher tactical simulation speeds (1.5x, 2x, 2.5x, 3x).',
+    description: 'Unlocks faster combat speed (up to 3.0x).',
     iconIndex: 1,
     maxLevel: 4,
     baseCoinCost: 45,
     costGrowth: 2.3,
-    baseDurationSec: 180, // 3 min first lab!
+    baseDurationSec: 180,
     durationGrowth: 3.0,
     effectText: (lv) => `Max Speed: ${(1 + lv * 0.5).toFixed(1)}x`,
   },
   {
     id: 'drone_bay',
     name: 'Orbital Drone Bay',
-    description: 'Deploys autonomous mechanical defense drones orbiting the Bastion Core.',
+    description: 'Deploys orbiting defense drones around core.',
     iconIndex: 3,
     maxLevel: 3,
     baseCoinCost: 75,
     costGrowth: 2.8,
-    baseDurationSec: 300, // 5 min
+    baseDurationSec: 300,
     durationGrowth: 3.2,
     effectText: (lv) => `${lv} Orbiting Drone${lv === 1 ? '' : 's'}`,
   },
   {
+    id: 'forward_deploy',
+    name: 'Forward Deployment',
+    description: 'Start runs at higher waves with bonus Cash.',
+    iconIndex: 13,
+    maxLevel: 4,
+    baseCoinCost: 90,
+    costGrowth: 2.2,
+    baseDurationSec: 260,
+    durationGrowth: 2.5,
+    effectText: (lv) => (lv === 0 ? 'Start Wave 1' : `Start Wave ${[1, 3, 5, 8, 10][lv]}`),
+  },
+  {
     id: 'auto_upgrade',
     name: 'Auto-Upgrade Bots',
-    description: 'Automatically spends excess Cash on your cheapest available upgrade every few seconds.',
+    description: 'Auto-buys cheapest in-run upgrade periodically.',
     iconIndex: 15,
     maxLevel: 5,
     baseCoinCost: 60,
     costGrowth: 2.1,
     baseDurationSec: 240,
     durationGrowth: 2.4,
-    effectText: (lv) => (lv === 0 ? 'Inactive' : `Auto-buy every ${Math.max(3, 13 - lv * 2)}s`),
+    effectText: (lv) => (lv === 0 ? 'Inactive' : `Every ${Math.max(3, 13 - lv * 2)}s`),
   },
   {
     id: 'crit_mastery',
     name: 'Crit Optics Lab',
-    description: 'Permanently amplifies critical strike damage across all turrets and weapons.',
+    description: 'Boosts global critical strike damage.',
     iconIndex: 2,
     maxLevel: 12,
     baseCoinCost: 50,
@@ -448,50 +509,50 @@ export const LAB_RESEARCHES: LabDef[] = [
   {
     id: 'coin_foundry',
     name: 'Alloy Extraction',
-    description: 'Refines fallen enemies into higher permanent Coin yields.',
+    description: 'Increases permanent Coin yield across runs.',
     iconIndex: 14,
     maxLevel: 15,
     baseCoinCost: 55,
     costGrowth: 1.62,
     baseDurationSec: 240,
     durationGrowth: 1.72,
-    effectText: (lv) => `+${lv * 12}% Coins Earned`,
+    effectText: (lv) => `+${lv * 12}% Coins`,
   },
   {
     id: 'offline_capacitor',
     name: 'Offline Capacitor',
-    description: 'Extends offline production cap up to 12 hours and increases offline Coin rate.',
+    description: 'Extends offline cap to 12h & boosts yield.',
     iconIndex: 13,
     maxLevel: 4,
     baseCoinCost: 65,
     costGrowth: 2.0,
     baseDurationSec: 300,
     durationGrowth: 2.2,
-    effectText: (lv) => `Cap ${8 + lv}h (+${lv * 15}% yield)`,
+    effectText: (lv) => `Cap ${8 + lv}h (+${lv * 15}%)`,
   },
   {
     id: 'fortress_plating',
     name: 'Composite Hull Lab',
-    description: 'Reinforces fortress structural armor and shield capacity permanently.',
+    description: 'Reinforces base Hull HP and Shield capacity.',
     iconIndex: 7,
     maxLevel: 12,
     baseCoinCost: 48,
     costGrowth: 1.62,
     baseDurationSec: 200,
     durationGrowth: 1.72,
-    effectText: (lv) => `+${lv * 18}% Base HP & Shield`,
+    effectText: (lv) => `+${lv * 18}% HP & Shield`,
   },
   {
     id: 'boss_hunter',
     name: 'Dreadnought Protocol',
-    description: 'Amplifies damage dealt against Mega Bosses and boosts Blueprint recovery.',
+    description: 'Higher Boss damage & bonus Blueprint chance.',
     iconIndex: 0,
     maxLevel: 10,
     baseCoinCost: 80,
     costGrowth: 1.75,
     baseDurationSec: 360,
     durationGrowth: 1.85,
-    effectText: (lv) => `+${lv * 22}% Boss Damage`,
+    effectText: (lv) => `+${lv * 22}% Boss DMG`,
   },
 ];
 
@@ -499,7 +560,7 @@ export const SUPER_WEAPONS: SuperWeaponDef[] = [
   {
     id: 'orbital_laser',
     name: 'Orbital Railgun Laser',
-    description: 'Fires a sweeping high-energy thermal beam that pierces enemy formations and melts Mega Boss armor.',
+    description: 'Sweeping piercing beam that melts Boss armor.',
     unlockWave: 10,
     blueprintCost: 2,
     upgradeBaseBlueprints: 2,
@@ -508,7 +569,7 @@ export const SUPER_WEAPONS: SuperWeaponDef[] = [
   {
     id: 'missile_barrage',
     name: 'Homing Missile Barrage',
-    description: 'Launches a coordinated salvo of smart seeker missiles with high-explosive area blast damage.',
+    description: 'Smart salvo rockets with heavy splash blasts.',
     unlockWave: 20,
     blueprintCost: 4,
     upgradeBaseBlueprints: 3,
@@ -517,7 +578,7 @@ export const SUPER_WEAPONS: SuperWeaponDef[] = [
   {
     id: 'emp_shockwave',
     name: 'EMP Shockwave Dome',
-    description: 'Detonates a full-arena electromagnetic pulse that stuns enemies, strips shields, and slams foes back.',
+    description: 'Full-arena stun, shield strip & knockback.',
     unlockWave: 30,
     blueprintCost: 6,
     upgradeBaseBlueprints: 3,
@@ -526,7 +587,7 @@ export const SUPER_WEAPONS: SuperWeaponDef[] = [
   {
     id: 'defense_drones',
     name: 'Defense Drone Squadron',
-    description: 'Upgrades autonomous orbiting defense drones with faster fire rate and higher plasma bolt damage.',
+    description: 'Boosts orbiting drone fire rate & plasma damage.',
     unlockWave: 15,
     blueprintCost: 3,
     upgradeBaseBlueprints: 2,

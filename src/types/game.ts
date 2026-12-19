@@ -15,6 +15,27 @@ export type EnemyType =
   | 'boss_aegis';
 
 export type SuperWeaponId = 'orbital_laser' | 'missile_barrage' | 'emp_shockwave' | 'defense_drones';
+export type TargetPriority = 'nearest' | 'boss' | 'fast' | 'strong';
+export type KillerCategory = 'swarm' | 'boss' | 'artillery' | 'heavy';
+
+export interface TacticalPerkDef {
+  id: string;
+  name: string;
+  effect: string;
+  iconIndex: number;
+  stat: 'damage' | 'crit_dmg' | 'knockback' | 'shield_regen' | 'cash_kill' | 'bounce' | 'boss_dmg' | 'fire_rate';
+  bonus: number;
+}
+
+export interface BountyState {
+  index: number;
+  kind: 'kills' | 'crits' | 'upgrades' | 'waves' | 'pods';
+  title: string;
+  progress: number;
+  target: number;
+  rewardCoins: number;
+  rewardBlueprints: number;
+}
 
 export interface UpgradeDef {
   id: string;
@@ -141,6 +162,7 @@ export interface SaveData {
   claimedAchievements: string[];
   dailyLastClaimDate: string; // YYYY-MM-DD
   dailyStreak: number; // 0..7
+  bounty: BountyState;
   introSeen: boolean;
   onboardingDone: boolean;
   removeAdsOwned: boolean;
@@ -159,6 +181,8 @@ export interface RunSummaryData {
   durationSec: number;
   isNewBestWave: boolean;
   doubledByAd: boolean;
+  killerCategory: KillerCategory;
+  tacticalHint: string;
 }
 
 export interface OfflineReportData {

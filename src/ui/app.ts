@@ -4,8 +4,10 @@ import {
   DAILY_REWARDS,
   IN_RUN_UPGRADES,
   LAB_RESEARCHES,
+  MILESTONE_LEVELS,
   SUPER_WEAPONS,
   WORKSHOP_UPGRADES,
+  createBountyForIndex,
   formatDuration,
   formatNumber,
   getBulkUpgradeCost,
@@ -31,6 +33,7 @@ import {
   processLabTimers,
 } from '../services/save';
 import {
+  BountyState,
   BuyMultiplier,
   ConsoleTab,
   MetaSubTab,
@@ -38,6 +41,7 @@ import {
   RunSummaryData,
   SaveData,
   SuperWeaponId,
+  TacticalPerkDef,
 } from '../types/game';
 import { playCinematicIntro } from './cinematicIntro';
 
@@ -71,6 +75,12 @@ export class BastionApp {
   private elDps!: HTMLElement;
   private elSpeedBtn!: HTMLButtonElement;
   private elOverdrive!: HTMLElement;
+  private elStreak!: HTMLElement;
+  private elTargetBtn!: HTMLButtonElement;
+  private elBountyStrip!: HTMLElement;
+  private elBountyProg!: HTMLElement;
+  private elBountyLabel!: HTMLElement;
+  private elBountyBtn!: HTMLButtonElement;
   private elSwBar!: HTMLElement;
   private elConsoleBody!: HTMLElement;
   private elToasts!: HTMLElement;
@@ -128,6 +138,8 @@ export class BastionApp {
     this.engine = new BattleEngine(canvas, this.atlas, this.save, {
       onHudTick: (snap) => this.updateHud(snap),
       onPickupArrived: (kind) => this.popHudPill(kind),
+      onBountyEvent: (kind, amount) => this.handleBountyEvent(kind, amount),
+      onOfferTacticalPerks: (options, wave) => this.openTacticalPerkModal(options, wave),
       onWaveCleared: (wave, freeName) => {
         if (freeName) {
           this.showToast(`AUTO-FABRICATOR: Free +1 ${freeName}!`, 'gold');
@@ -155,6 +167,7 @@ export class BastionApp {
 
     this.engine.start();
     this.renderConsoleBody(true);
+    this.renderBountyStrip();
     this.updateDots();
 
     // Live Lab countdown ticker (1 Hz)
@@ -299,7 +312,11 @@ export class BastionApp {
           <div class="toast-container" id="toast-container"></div>
 
           <div class="arena-bottom-overlay">
-            <div class="overdrive-pill" id="hud-overdrive">⚡ OVERDRIVE 30s</div>
+            <div class="arena-left-controls">
+              <div class="overdrive-pill" id="hud-overdrive">⚡ OVERDRIVE 30s</div>
+              <div class="streak-pill" id="hud-streak">🔥 x10 (+5% $)</div>
+              <button class="target-btn" id="btn-target" title="Target Priority">🎯 NEAREST</button>
+            </div>
             <div class="super-weapons-bar" id="hud-sw-bar"></div>
           </div>
         </section>
@@ -315,6 +332,12 @@ export class BastionApp {
               <div class="baked-bar-label" id="hud-sh-label">SH 28/28</div>
             </div>
             <div class="dps-chip" id="hud-dps">DPS 18</div>
+          </div>
+
+          <div class="bounty-strip" id="bounty-strip">
+            <div class="bounty-prog-bg" id="bounty-prog" style="width:0%"></div>
+            <span class="bounty-label" id="bounty-label">🎯 Bounty</span>
+            <button class="bounty-claim-btn" id="bounty-claim-btn" disabled>⚙ +35</button>
           </div>
 
           <div class="tabs-row" id="console-tabs">
@@ -350,6 +373,12 @@ export class BastionApp {
     this.elDps = document.getElementById('hud-dps')!;
     this.elSpeedBtn = document.getElementById('btn-speed') as HTMLButtonElement;
     this.elOverdrive = document.getElementById('hud-overdrive')!;
+    this.elStreak = document.getElementById('hud-streak')!;
+    this.elTargetBtn = document.getElementById('btn-target') as HTMLButtonElement;
+    this.elBountyStrip = document.getElementById('bounty-strip')!;
+    this.elBountyProg = document.getElementById('bounty-prog')!;
+    this.elBountyLabel = document.getElementById('bounty-label')!;
+    this.elBountyBtn = document.getElementById('bounty-claim-btn') as HTMLButtonElement;
     this.elSwBar = document.getElementById('hud-sw-bar')!;
     this.elConsoleBody = document.getElementById('console-body')!;
     this.elToasts = document.getElementById('toast-container')!;
@@ -369,8 +398,17 @@ export class BastionApp {
       this.renderConsoleBody(true);
     });
 
-    // Top icon buttons
+    // Top icon buttons + Target Priority + Bounty Claim
     this.elSpeedBtn.addEventListener('click', () => this.cycleGameSpeed());
+    this.elTargetBtn.addEventListener('click', () => {
+      audioEngine.unlock();
+      audioEngine.playUiClick(false);
+      if (!this.engine) return;
+      const next = this.engine.cycleTargetPriority();
+      this.elTargetBtn.textContent = `🎯 ${next.toUpperCase()}`;
+      this.showToast(`Target Priority: ${next.toUpperCase()}`, 'info');
+    });
+    this.elBountyBtn.addEventListener('click', () => this.claimBounty());
     document.getElementById('btn-daily')!.addEventListener('click', () => {
       audioEngine.unlock();
       audioEngine.playUiClick(false);
@@ -446,7 +484,7 @@ export class BastionApp {
 
     this.elBossWrap.classList.toggle('visible', snap.bossActive);
     if (snap.bossActive) {
-      this.elBossName.textContent = `⚠ ${snap.bossName}`;
+      this.elBossName.textContent = snap.bossExposed ? `⚡ ${snap.bossName} • EXPOSED +50%!` : `⚠ ${snap.bossName}`;
       const pct = Math.max(0, Math.round(snap.bossHpRatio * 100));
       this.elBossPct.textContent = `${pct}%`;
       this.elBossFill.style.width = `${pct}%`;
@@ -460,12 +498,25 @@ export class BastionApp {
     this.elShLabel.textContent = `SH ${formatNumber(snap.shield)}/${formatNumber(snap.maxShield)}`;
     this.elDps.textContent = `DPS ${formatNumber(snap.dps)}`;
 
-    if (snap.overdriveLeft > 0) {
+    if (snap.thermalActiveLeft > 0) {
+      this.elOverdrive.classList.add('visible');
+      this.elOverdrive.textContent = `🔥 OVERCHARGE ${Math.ceil(snap.thermalActiveLeft)}s`;
+    } else if (snap.overdriveLeft > 0) {
       this.elOverdrive.classList.add('visible');
       this.elOverdrive.textContent = `⚡ OVERDRIVE ${Math.ceil(snap.overdriveLeft)}s`;
     } else {
       this.elOverdrive.classList.remove('visible');
     }
+
+    if (snap.killStreak >= 10) {
+      const pctBonus = snap.killStreak >= 50 ? 15 : snap.killStreak >= 25 ? 10 : 5;
+      this.elStreak.classList.add('visible');
+      this.elStreak.textContent = `🔥 x${snap.killStreak} (+${pctBonus}% $)`;
+    } else {
+      this.elStreak.classList.remove('visible');
+    }
+
+    this.elTargetBtn.textContent = `🎯 ${snap.targetPriority.toUpperCase()}`;
 
     this.renderSuperWeaponButtons(snap);
 
@@ -673,8 +724,11 @@ export class BastionApp {
             const curM = getMilestoneMultiplier(lv);
             const isMax = lv >= w.maxLevel;
             const canAfford = !isMax && this.save.coins >= cost;
+            const prevM = MILESTONE_LEVELS.filter((m) => m <= lv).pop() || 0;
+            const milePct = nextM ? Math.round(((lv - prevM) / (nextM - prevM)) * 100) : 100;
+            const isNextSpike = nextM === lv + 1;
             return `
-              <div class="baked-card upg-card">
+              <div class="baked-card upg-card ${isNextSpike && canAfford ? 'next-milestone' : ''}">
                 <div class="upg-top">
                   <img class="upg-icon" src="./assets/icons/stat_${w.iconIndex}.png" alt="" />
                   <div class="upg-info">
@@ -685,9 +739,12 @@ export class BastionApp {
                     </div>
                   </div>
                 </div>
-                <div style="font-size:11.5px;color:var(--text-muted);display:flex;justify-content:space-between;font-weight:700;">
-                  <span>Permanent</span>
-                  <span>${nextM ? `2x at Lv ${nextM}` : 'All 2x Earned'}</span>
+                <div>
+                  <div style="font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;font-weight:800;">
+                    <span>${nextM ? `Next 2x: ${lv}/${nextM}` : 'All 2x Earned'}</span>
+                    <span>${isNextSpike ? '⚡ 2x NEXT!' : `${milePct}%`}</span>
+                  </div>
+                  <div class="ws-mile-track"><div class="ws-mile-fill" style="width:${milePct}%"></div></div>
                 </div>
                 <button class="baked-btn baked-btn-accent upg-buy-btn" data-ws="${w.id}" ${canAfford ? '' : 'disabled'}>
                   ${isMax ? 'MAXED' : `⚙ ${formatNumber(cost)} Coins`}
@@ -937,19 +994,98 @@ export class BastionApp {
     delete this.elModalBackdrop.dataset.locked;
   }
 
+  private handleBountyEvent(kind: BountyState['kind'], amount: number): void {
+    const b = this.save.bounty;
+    if (!b || b.kind !== kind || b.progress >= b.target) return;
+    b.progress = Math.min(b.target, b.progress + amount);
+    this.renderBountyStrip();
+    if (b.progress >= b.target) {
+      audioEngine.playCoin();
+      this.showToast(`BOUNTY COMPLETE: ${b.title}! Tap Claim!`, 'gold');
+    }
+  }
+
+  private renderBountyStrip(): void {
+    const b = this.save.bounty;
+    if (!b) return;
+    const done = b.progress >= b.target;
+    const pct = Math.min(100, Math.round((b.progress / Math.max(1, b.target)) * 100));
+    this.elBountyStrip.classList.toggle('ready', done);
+    this.elBountyProg.style.width = `${pct}%`;
+    this.elBountyLabel.textContent = `🎯 ${b.title} (${Math.min(b.progress, b.target)}/${b.target})`;
+    const rewardText = b.rewardBlueprints > 0 ? `+${b.rewardCoins}⚙ +${b.rewardBlueprints}BP` : `+${b.rewardCoins}⚙`;
+    this.elBountyBtn.disabled = !done;
+    this.elBountyBtn.textContent = done ? `CLAIM ${rewardText}` : rewardText;
+  }
+
+  private claimBounty(): void {
+    const b = this.save.bounty;
+    if (!b || b.progress < b.target) return;
+    audioEngine.unlock();
+    audioEngine.playUpgradeClank();
+    nativeService.haptic(false, this.save.settings.haptics);
+    this.save.coins += b.rewardCoins;
+    this.save.blueprints += b.rewardBlueprints;
+    this.save.stats.totalCoinsEarned += b.rewardCoins;
+    this.popHudPill('coin');
+    if (b.rewardBlueprints > 0) this.popHudPill('blueprint');
+    this.showToast(`Claimed +${b.rewardCoins} Coins${b.rewardBlueprints > 0 ? ` & +${b.rewardBlueprints} BP` : ''}!`, 'gold');
+    this.save.bounty = createBountyForIndex(b.index + 1);
+    persistSave(this.save);
+    this.renderBountyStrip();
+  }
+
+  private openTacticalPerkModal(options: TacticalPerkDef[], wave: number): void {
+    this.openModal(
+      `
+      <div class="modal-header">
+        <h2 class="modal-title">⚡ Tactical Directive • Wave ${wave}</h2>
+      </div>
+      <div class="modal-scroll">
+        <p class="justified-copy">Choose 1 tactical boost for the rest of this run:</p>
+        ${options
+          .map(
+            (p, idx) => `
+            <div class="baked-card perk-card" data-perk-idx="${idx}">
+              <img class="upg-icon" src="./assets/icons/stat_${p.iconIndex}.png" alt="" />
+              <div class="meta-text">
+                <div class="upg-name">${p.name}</div>
+                <div style="font-size:13px;font-weight:900;color:var(--accent-cyan);">${p.effect}</div>
+              </div>
+              <button class="baked-btn baked-btn-accent" style="min-width:82px;font-size:12px;">PICK</button>
+            </div>
+          `
+          )
+          .join('')}
+      </div>
+    `,
+      true
+    );
+
+    this.elModalBox.querySelectorAll('.perk-card[data-perk-idx]').forEach((card) => {
+      card.addEventListener('click', () => {
+        const idx = Number((card as HTMLElement).dataset.perkIdx);
+        const picked = options[idx];
+        if (!picked) return;
+        this.closeModal();
+        this.engine.applyTacticalPerk(picked);
+      });
+    });
+  }
+
   private openOnboardingModal(step: number): void {
     const steps = [
       {
-        title: 'Welcome, Bastion Commander!',
-        body: 'Your automated Bastion Core Fortress tracks and engages rogue mechanical waves automatically. Spend Cash earned from destroyed enemies in the Offense, Defense, and Utility console below to power up your fortress in real time.',
+        title: 'Bastion Core Online',
+        body: 'Your fortress fires automatically. Spend Cash below on Offense, Defense, and Utility—tap 🎯 Target to focus Bosses or fast swarms.',
       },
       {
-        title: 'Supply Pods & Mega Bosses',
-        body: 'Every 10th wave unleashes a colossal Mega Boss that drops rare Blueprints and large Coin caches. Watch the battlefield for airborne Supply Pods—tap them to trigger a 30-second Overdrive Frenzy or claim an instant tactical Cash drop!',
+        title: 'Active Combat Hooks',
+        body: 'Tap Supply Pods for 30s Overdrive. When the gold ring fills to 100%, tap your Bastion Core for Thermal Overcharge!',
       },
       {
-        title: 'Permanent Growth & Offline Lab',
-        body: 'You never lose your meta progress. Invest permanent Coins in the Workshop for explosive 2x milestone spikes at levels 10, 25, 50, and 100, and queue Offline Lab researches that continue advancing even while the game is closed.',
+        title: 'Permanent Meta Growth',
+        body: 'Upgrade Workshop with Coins for 2x spikes (Lv 10/25/50/100) and queue Offline Lab tech that advances 24/7.',
       },
     ];
     const cur = steps[step];
@@ -992,10 +1128,10 @@ export class BastionApp {
     this.openModal(
       `
       <div class="modal-header">
-        <h2 class="modal-title">⚠ Core Integrity Critical!</h2>
+        <h2 class="modal-title">⚠ Core Critical • Wave ${this.engine.wave}</h2>
       </div>
       <div class="modal-scroll">
-        <p class="justified-copy">Your Bastion Core has taken critical damage on Wave ${this.engine.wave}. Activate emergency Second Wind protocol to restore 65% Hull Integrity, recharge 100% Energy Shield, and blast back all nearby enemies with an EMP shockwave!</p>
+        <p class="justified-copy">Activate Second Wind to restore 65% HP, 100% Shield, and blast back all nearby enemies with EMP!</p>
       </div>
       <div class="modal-actions">
         <button class="baked-btn" id="sw-end">End Deployment</button>
@@ -1032,9 +1168,9 @@ export class BastionApp {
           <h2 class="modal-title">${summary.isNewBestWave ? '🏆 New Wave Record!' : 'Deployment Summary'}</h2>
         </div>
         <div class="modal-scroll">
-          <p class="justified-copy">Your Bastion held Tier ${summary.tier} through Wave ${summary.waveReached}. All earned permanent Coins and Blueprints have been secured for Workshop upgrades and Lab research.</p>
+          <div class="tactical-hint-box">💡 ${summary.tacticalHint}</div>
           <div class="stat-grid-2">
-            <div class="stat-tile"><span class="k">Wave Reached</span><span class="v">${summary.waveReached}</span></div>
+            <div class="stat-tile"><span class="k">Wave Reached</span><span class="v">W${summary.waveReached} (T${summary.tier})</span></div>
             <div class="stat-tile"><span class="k">Hostiles Destroyed</span><span class="v">${formatNumber(summary.kills)}</span></div>
             <div class="stat-tile"><span class="k">Permanent Coins</span><span class="v coin-val">+${formatNumber(summary.coinsEarned)}</span></div>
             <div class="stat-tile"><span class="k">Blueprints</span><span class="v bp-val">+${summary.blueprintsEarned}</span></div>
@@ -1292,9 +1428,9 @@ export class BastionApp {
           <button class="mult-btn ${s.damageNumbers ? 'active' : ''}" id="set-dmgnum">${s.damageNumbers ? 'ON' : 'OFF'}</button>
         </div>
 
-        <div class="baked-card" style="padding:4px 6px;">
-          <div class="upg-name" style="font-size:13px;">🛡 Remove Ads Pack — USD 4.99</div>
-          <p class="justified-copy" style="font-size:11.5px;margin:4px 0 8px;">Permanently removes Banner and Interstitial ads and grants instant free access to all 2x Coin, Second Wind, and Lab Speed-Up perks.</p>
+        <div class="baked-card" style="padding:6px 8px;">
+          <div class="upg-name" style="font-size:14px;">🛡 Remove Ads Pack — USD 4.99</div>
+          <p class="justified-copy" style="font-size:12.5px;margin:4px 0 8px;">Removes Banner & Interstitial ads permanently and unlocks instant free 2x Coins, Second Wind & Lab Speed-Ups.</p>
           <div class="modal-actions">
             <button class="baked-btn baked-btn-accent" id="btn-buy-noads" ${this.save.removeAdsOwned ? 'disabled' : ''}>
               ${this.save.removeAdsOwned ? '✓ Remove Ads Owned' : 'Remove Ads ($4.99)'}
@@ -1422,7 +1558,7 @@ export class BastionApp {
           <div style="font-family:var(--font-display);font-weight:900;font-size:16px;margin-top:6px;">Bastion Core: Idle Defense</div>
           <div style="font-size:11px;color:var(--text-muted);font-weight:700;">Version 1.0.0 • Crafted by F7 Developer</div>
         </div>
-        <p class="justified-copy">Bastion Core: Idle Defense is a tactical mechanical fortress defense game built with custom 3D-baked tactile controls, high-craft 2D cel-shaded artwork, clean mechanical sound design without instrumental music, and fair milestone-driven progression free of paid gambling or lootboxes.</p>
+        <p class="justified-copy">Tactical idle fortress defense by F7 Developer. Custom Blender-baked 9-slice controls, clean mechanical SFX without instrumental music, and fair milestone progression with zero paid gacha.</p>
       </div>
       <div class="modal-actions">
         <button class="baked-btn baked-btn-accent" id="ab-back">Back to Settings</button>

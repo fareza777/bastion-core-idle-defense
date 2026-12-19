@@ -2,9 +2,11 @@ import {
   BIOMES,
   IN_RUN_UPGRADES,
   SUPER_WEAPONS,
+  TACTICAL_PERKS,
   formatNumber,
   getBossCoinReward,
   getCashPerKill,
+  getPostMortemHint,
   getWaveClearCash,
   getWaveClearCoins,
   getWaveEnemyAtk,
@@ -14,7 +16,16 @@ import {
 } from '../config/economy';
 import { audioEngine } from '../services/audio';
 import { nativeService } from '../services/native';
-import { EnemyType, RunSummaryData, SaveData, SuperWeaponId } from '../types/game';
+import {
+  BountyState,
+  EnemyType,
+  KillerCategory,
+  RunSummaryData,
+  SaveData,
+  SuperWeaponId,
+  TacticalPerkDef,
+  TargetPriority,
+} from '../types/game';
 import { SpriteAtlas } from './assets';
 import { Ease, SpringValue, clamp01 } from './tween';
 
@@ -42,6 +53,8 @@ interface EnemyEntity {
   stunTimer: number;
   attackCd: number;
   specialCd: number;
+  telegraphTimer: number;
+  exposedTimer: number;
   cashValue: number;
 }
 
@@ -59,6 +72,7 @@ interface ProjectileEntity {
   bouncesLeft: number;
   hitIds: number[];
   kind: 'bullet' | 'drone' | 'missile' | 'enemy_shell';
+  evoTier: number; // 0 = cyan, 1 = amber plasma, 2 = hyper-rail electric
   targetId: number;
   life: number;
   splashRadius: number;
@@ -77,6 +91,16 @@ interface ParticleEntity {
   kind: 'spark' | 'smoke' | 'debris' | 'explosion' | 'ring' | 'casing' | 'scorch' | 'trail';
   angle: number;
   spin: number;
+}
+
+interface BounceArcFx {
+  active: boolean;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  life: number;
+  maxLife: number;
 }
 
 interface FloatingText {
@@ -139,6 +163,7 @@ export interface BattleSnapshot {
   bossActive: boolean;
   bossName: string;
   bossHpRatio: number;
+  bossExposed: boolean;
   cash: number;
   runCoins: number;
   runBlueprints: number;
@@ -148,6 +173,11 @@ export interface BattleSnapshot {
   maxShield: number;
   dps: number;
   overdriveLeft: number;
+  overchargePct: number; // 0..100
+  thermalActiveLeft: number;
+  killStreak: number;
+  targetPriority: TargetPriority;
+  activePerksCount: number;
   weaponCooldowns: Record<SuperWeaponId, number>;
   weaponMaxCooldowns: Record<SuperWeaponId, number>;
   upgradeLevels: Record<string, number>;
@@ -157,6 +187,8 @@ export interface BattleSnapshot {
 export interface BattleCallbacks {
   onHudTick: (snap: BattleSnapshot) => void;
   onPickupArrived?: (kind: 'cash' | 'coin' | 'blueprint') => void;
+  onBountyEvent?: (kind: BountyState['kind'], amount: number) => void;
+  onOfferTacticalPerks?: (options: TacticalPerkDef[], wave: number) => void;
   onWaveCleared: (wave: number, freeUpgradeName: string | null) => void;
   onOfferSecondWind: () => void;
   onRunEnded: (summary: RunSummaryData) => void;
@@ -187,17 +219,33 @@ export class BattleEngine {
   public runBosses = 0;
   public runElapsedSec = 0;
   public upgradeLevels: Record<string, number> = {};
+  public targetPriority: TargetPriority = 'nearest';
   public paused = false;
   public gameOver = false;
   public reviveUsed = false;
+  private lastKillerCategory: KillerCategory = 'heavy';
 
-  // Fortress state & juicy Spring Tweens
+  // In-Run Tactical Perks (stacking bonuses chosen every 5 waves)
+  private perkBonuses: Record<TacticalPerkDef['stat'], number> = {
+    damage: 0,
+    crit_dmg: 0,
+    knockback: 0,
+    shield_regen: 0,
+    cash_kill: 0,
+    bounce: 0,
+    boss_dmg: 0,
+    fire_rate: 0,
+  };
+  private activePerksCount = 0;
+
+  // Fortress state & Spring Tweens
   private hp = 120;
   private maxHp = 120;
   private shield = 28;
   private maxShield = 28;
   private shieldHitCooldown = 0;
   private shieldPulse = 0;
+  private repairFlash = 0;
   private turretAngle = -Math.PI / 2;
   private recoilSpring = new SpringValue(0, 420, 22);
   private coreScaleSpring = new SpringValue(1, 320, 16);
@@ -211,19 +259,24 @@ export class BattleEngine {
   private hitStopTimer = 0;
   private radarAngle = 0;
 
+  // Active Skill Hooks: Core Overcharge + Kill-Streak Overclock
+  private overcharge = 0; // 0..100
+  private thermalTimer = 0; // 8s Thermal Overcharge when player taps full Core!
+  private killStreak = 0;
+  private streakTimer = 0;
+
   // Wave spawner state
   private waveTotalToSpawn = 8;
   private waveSpawned = 0;
   private waveKilled = 0;
   private spawnTimer = 0.4;
-  private waveBannerTimer = 0;
   private bossWarningTimer = 0;
   private activeBossId = -1;
   private activeBossName = '';
 
   // Overdrive & Super Weapons
   private overdriveTimer = 0;
-  private supplyPodTimer = 18;
+  private supplyPodTimer = 16;
   private supplyPod: SupplyPod = { active: false, x: 0, y: 0, vx: 0, vy: 0, bobPhase: 0, spawnAge: 0, rewardKind: 'overdrive' };
   private weaponCds: Record<SuperWeaponId, number> = {
     orbital_laser: 0,
@@ -239,10 +292,11 @@ export class BattleEngine {
   private nextEntityId = 1;
   private hudSyncTimer = 0;
 
-  // Pre-allocated Object Pools (locked 60 FPS with minimal GC)
+  // Pre-allocated Object Pools
   private enemies: EnemyEntity[] = [];
   private projectiles: ProjectileEntity[] = [];
   private particles: ParticleEntity[] = [];
+  private bounceArcs: BounceArcFx[] = [];
   private floatTexts: FloatingText[] = [];
   private pickups: ArcPickup[] = [];
   private shieldRipples: ShieldRipple[] = [];
@@ -272,14 +326,15 @@ export class BattleEngine {
         active: false, id: 0, type: 'scout_drone', isBoss: false, isElite: false,
         x: 0, y: 0, vx: 0, vy: 0, angle: 0, radius: 14,
         hp: 10, maxHp: 10, shield: 0, maxShield: 0, speed: 40, atk: 4,
-        animTime: 0, spawnAge: 0, hitFlash: 0, stunTimer: 0, attackCd: 0, specialCd: 0, cashValue: 4,
+        animTime: 0, spawnAge: 0, hitFlash: 0, stunTimer: 0, attackCd: 0, specialCd: 0,
+        telegraphTimer: 0, exposedTimer: 0, cashValue: 4,
       });
     }
     for (let i = 0; i < 160; i++) {
       this.projectiles.push({
         active: false, x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0,
         damage: 10, isCrit: false, knockback: 0, bouncesLeft: 0, hitIds: [],
-        kind: 'bullet', targetId: -1, life: 0, splashRadius: 0,
+        kind: 'bullet', evoTier: 0, targetId: -1, life: 0, splashRadius: 0,
       });
     }
     for (let i = 0; i < 280; i++) {
@@ -287,6 +342,9 @@ export class BattleEngine {
         active: false, x: 0, y: 0, vx: 0, vy: 0, size: 4,
         life: 0, maxLife: 0.4, color: '#fff', kind: 'spark', angle: 0, spin: 0,
       });
+    }
+    for (let i = 0; i < 24; i++) {
+      this.bounceArcs.push({ active: false, x1: 0, y1: 0, x2: 0, y2: 0, life: 0, maxLife: 0.18 });
     }
     for (let i = 0; i < 54; i++) {
       this.floatTexts.push({
@@ -312,10 +370,6 @@ export class BattleEngine {
     }
   }
 
-  public updateAtlas(atlas: SpriteAtlas): void {
-    this.atlas = atlas;
-  }
-
   public handleResize(): void {
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
@@ -336,15 +390,27 @@ export class BattleEngine {
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
 
+      // 1. Tap airborne Supply Pod!
       if (this.supplyPod.active) {
         const dx = px - this.supplyPod.x;
         const dy = py - this.supplyPod.y;
-        if (dx * dx + dy * dy <= (38 * this.arenaScale) ** 2) {
+        if (dx * dx + dy * dy <= (40 * this.arenaScale) ** 2) {
           this.collectSupplyPod();
           return;
         }
       }
 
+      // 2. Tap Bastion Core directly to trigger Thermal Overcharge when 100% charged!
+      const cdx = px - this.cx;
+      const cdy = py - this.cy;
+      if (cdx * cdx + cdy * cdy <= (48 * this.arenaScale) ** 2) {
+        if (this.overcharge >= 100 && this.thermalTimer <= 0 && !this.paused && !this.gameOver) {
+          this.activateThermalOvercharge();
+          return;
+        }
+      }
+
+      // 3. Tap enemy pulse feedback
       for (const en of this.enemies) {
         if (!en.active) continue;
         const dx = px - en.x;
@@ -355,6 +421,42 @@ export class BattleEngine {
         }
       }
     });
+  }
+
+  public activateThermalOvercharge(): void {
+    this.overcharge = 0;
+    this.thermalTimer = 8.0;
+    this.coreScaleSpring.impulse(3.6);
+    this.spawnRing(this.cx, this.cy, '#F59E0B', 145 * this.arenaScale);
+    this.spawnRing(this.cx, this.cy, '#FFFFFF', 95 * this.arenaScale);
+    this.addShake(5);
+    audioEngine.playShieldOnline();
+    audioEngine.playUpgradeClank();
+    nativeService.haptic(false, this.save.settings.haptics);
+    this.cb.onToast('🔥 CORE OVERCHARGE! +65% Fire Rate & +40% Crit (8s)', 'gold');
+    this.emitHud();
+  }
+
+  public cycleTargetPriority(): TargetPriority {
+    const order: TargetPriority[] = ['nearest', 'boss', 'fast', 'strong'];
+    const idx = order.indexOf(this.targetPriority);
+    this.targetPriority = order[(idx + 1) % order.length];
+    this.emitHud();
+    return this.targetPriority;
+  }
+
+  public applyTacticalPerk(perk: TacticalPerkDef): void {
+    this.perkBonuses[perk.stat] += perk.bonus;
+    this.activePerksCount += 1;
+    if (perk.stat === 'shield_regen') {
+      this.recalcFortressVitals(false);
+    }
+    this.coreScaleSpring.impulse(2.8);
+    this.spawnRing(this.cx, this.cy, '#F59E0B', 84 * this.arenaScale);
+    audioEngine.playUpgradeClank();
+    this.cb.onToast(`PERK ACTIVE: ${perk.name} (${perk.effect})`, 'gold');
+    this.paused = false;
+    this.emitHud();
   }
 
   public start(): void {
@@ -385,8 +487,14 @@ export class BattleEngine {
   }
 
   public startNewRun(): void {
-    this.wave = 1;
-    this.cash = 16;
+    // Forward Deployment Lab Wave-Skip!
+    const fdLv = Math.min(4, this.save.labLevels['forward_deploy'] || 0);
+    const startWaves = [1, 3, 5, 8, 10];
+    const startCash = [16, 65, 145, 290, 460];
+    const startWave = this.save.stats.highestWave >= 15 ? startWaves[fdLv] : 1;
+
+    this.wave = startWave;
+    this.cash = startWave > 1 ? startCash[fdLv] : 16;
     this.runCoins = 0;
     this.runBlueprints = 0;
     this.runKills = 0;
@@ -396,10 +504,20 @@ export class BattleEngine {
     for (const u of IN_RUN_UPGRADES) {
       this.upgradeLevels[u.id] = 0;
     }
+    this.perkBonuses = {
+      damage: 0, crit_dmg: 0, knockback: 0, shield_regen: 0,
+      cash_kill: 0, bounce: 0, boss_dmg: 0, fire_rate: 0,
+    };
+    this.activePerksCount = 0;
     this.gameOver = false;
     this.paused = false;
     this.reviveUsed = false;
+    this.lastKillerCategory = 'heavy';
     this.overdriveTimer = 0;
+    this.overcharge = 0;
+    this.thermalTimer = 0;
+    this.killStreak = 0;
+    this.streakTimer = 0;
     this.supplyPod.active = false;
     this.supplyPodTimer = 15;
     this.laserFx.active = false;
@@ -407,6 +525,7 @@ export class BattleEngine {
     this.activeBossName = '';
     this.bossWarningTimer = 0;
     this.hitStopTimer = 0;
+    this.repairFlash = 0;
     this.recoilSpring.snap(0);
     this.coreScaleSpring.snap(1);
     this.lastVisualTier = this.getFortressVisualTier();
@@ -414,6 +533,7 @@ export class BattleEngine {
     for (const e of this.enemies) e.active = false;
     for (const p of this.projectiles) p.active = false;
     for (const pt of this.particles) pt.active = false;
+    for (const ba of this.bounceArcs) ba.active = false;
     for (const ft of this.floatTexts) ft.active = false;
     for (const pk of this.pickups) pk.active = false;
     for (const sr of this.shieldRipples) sr.active = false;
@@ -423,7 +543,10 @@ export class BattleEngine {
     }
 
     this.recalcFortressVitals(true);
-    this.beginWave(1);
+    this.beginWave(startWave);
+    if (startWave > 1) {
+      this.cb.onToast(`FORWARD DEPLOYMENT: Wave ${startWave} (+$${formatNumber(this.cash)} Cash)!`, 'gold');
+    }
     this.emitHud();
   }
 
@@ -435,14 +558,14 @@ export class BattleEngine {
 
     switch (id) {
       case 'damage':
-        return raw * getWorkshopMultiplier(this.save, 'ws_damage');
+        return raw * getWorkshopMultiplier(this.save, 'ws_damage') * (1 + this.perkBonuses.damage);
       case 'fire_rate':
-        return Math.min(18, raw * getWorkshopMultiplier(this.save, 'ws_fire_rate'));
+        return Math.min(20, raw * getWorkshopMultiplier(this.save, 'ws_fire_rate') * (1 + this.perkBonuses.fire_rate));
       case 'crit_chance':
-        return Math.min(85, raw + (this.save.workshopLevels['ws_crit'] || 0) * 0.8);
+        return Math.min(95, raw + (this.save.workshopLevels['ws_crit'] || 0) * 0.8 + (this.thermalTimer > 0 ? 40 : 0));
       case 'crit_mult': {
         const labCrit = 1 + (this.save.labLevels['crit_mastery'] || 0) * 0.18;
-        return raw * (1 + (this.save.workshopLevels['ws_crit'] || 0) * 0.06) * labCrit;
+        return raw * (1 + (this.save.workshopLevels['ws_crit'] || 0) * 0.06) * labCrit * (1 + this.perkBonuses.crit_dmg);
       }
       case 'max_hp': {
         const labHp = 1 + (this.save.labLevels['fortress_plating'] || 0) * 0.18;
@@ -450,12 +573,14 @@ export class BattleEngine {
       }
       case 'shield_regen': {
         const labSh = 1 + (this.save.labLevels['fortress_plating'] || 0) * 0.18;
-        return raw * getWorkshopMultiplier(this.save, 'ws_shield') * labSh;
+        return raw * getWorkshopMultiplier(this.save, 'ws_shield') * labSh * (1 + this.perkBonuses.shield_regen);
       }
       case 'knockback':
-        return raw * getWorkshopMultiplier(this.save, 'ws_knockback');
-      case 'cash_kill':
-        return raw * getWorkshopMultiplier(this.save, 'ws_cash');
+        return raw * getWorkshopMultiplier(this.save, 'ws_knockback') * (1 + this.perkBonuses.knockback);
+      case 'cash_kill': {
+        const streakBonus = this.killStreak >= 50 ? 1.15 : this.killStreak >= 25 ? 1.10 : this.killStreak >= 10 ? 1.05 : 1.0;
+        return raw * getWorkshopMultiplier(this.save, 'ws_cash') * (1 + this.perkBonuses.cash_kill) * streakBonus;
+      }
       case 'wave_bonus':
         return raw * getWorkshopMultiplier(this.save, 'ws_cash');
       case 'coin_mult': {
@@ -467,7 +592,7 @@ export class BattleEngine {
       case 'free_upgrade':
         return Math.min(85, raw);
       case 'bounce_shot':
-        return Math.min(90, raw);
+        return Math.min(92, raw + this.perkBonuses.bounce);
       default:
         return raw;
     }
@@ -488,6 +613,13 @@ export class BattleEngine {
     return 0;
   }
 
+  public getProjectileEvoTier(): number {
+    const lv = (this.upgradeLevels['damage'] || 0) + (this.save.workshopLevels['ws_damage'] || 0);
+    if (lv >= 25) return 2;
+    if (lv >= 10) return 1;
+    return 0;
+  }
+
   public getActiveDroneCount(): number {
     const labDrones = this.save.labLevels['drone_bay'] || 0;
     const swUnlocked = (this.save.superWeaponLevels.defense_drones || 0) > 0 ? 1 : 0;
@@ -503,18 +635,23 @@ export class BattleEngine {
       this.hp = this.maxHp;
       this.shield = this.maxShield;
     } else {
-      if (this.maxHp > prevMaxHp) this.hp = Math.min(this.maxHp, this.hp + (this.maxHp - prevMaxHp));
-      if (this.maxShield > prevMaxSh) this.shield = Math.min(this.maxShield, this.shield + (this.maxShield - prevMaxSh));
+      if (this.maxHp > prevMaxHp) {
+        this.hp = Math.min(this.maxHp, this.hp + (this.maxHp - prevMaxHp));
+        this.repairFlash = 1.0;
+      }
+      if (this.maxShield > prevMaxSh) {
+        this.shield = Math.min(this.maxShield, this.shield + (this.maxShield - prevMaxSh));
+        this.repairFlash = 1.0;
+      }
     }
 
-    // Celebrate Fortress Chassis Tier Evolution with juicy flash + spring pop!
     const curTier = this.getFortressVisualTier();
     if (!refill && curTier > this.lastVisualTier) {
       this.lastVisualTier = curTier;
       this.coreScaleSpring.impulse(3.2);
-      this.spawnRing(this.cx, this.cy, '#F59E0B', 90 * this.arenaScale);
+      this.spawnRing(this.cx, this.cy, '#F59E0B', 92 * this.arenaScale);
       audioEngine.playUpgradeClank();
-      this.cb.onToast(`BASTION EVOLVED TO TIER ${curTier + 1} CITADEL!`, 'gold');
+      this.cb.onToast(`BASTION EVOLVED: TIER ${curTier + 1} CITADEL!`, 'gold');
     }
   }
 
@@ -524,6 +661,7 @@ export class BattleEngine {
     }
     this.coreScaleSpring.impulse(2.1);
     this.spawnRing(this.cx, this.cy, '#38BDF8', 54 * this.arenaScale);
+    this.cb.onBountyEvent?.('upgrades', 1);
     this.emitHud();
   }
 
@@ -533,11 +671,12 @@ export class BattleEngine {
     this.gameOver = false;
     this.hp = this.maxHp * 0.65;
     this.shield = this.maxShield;
+    this.repairFlash = 1.0;
     this.coreScaleSpring.impulse(3.5);
     this.triggerShockwaveBurst(245 * this.arenaScale, this.getStatValue('damage') * 6, true);
     audioEngine.playShieldOnline();
     audioEngine.playEmpShockwave();
-    this.cb.onToast('SECOND WIND ACTIVATED! Core Restored!', 'gold');
+    this.cb.onToast('SECOND WIND! Core Restored + EMP Blast!', 'gold');
     this.emitHud();
   }
 
@@ -580,6 +719,8 @@ export class BattleEngine {
       durationSec: this.runElapsedSec,
       isNewBestWave,
       doubledByAd: false,
+      killerCategory: this.lastKillerCategory,
+      tacticalHint: getPostMortemHint(this.lastKillerCategory),
     });
   }
 
@@ -594,7 +735,7 @@ export class BattleEngine {
     this.weaponCds[id] = Math.max(10, def.cooldownSec - (lv - 1) * 1.2);
 
     if (id === 'orbital_laser') {
-      const target = this.findNearestEnemy(9999);
+      const target = this.findPriorityEnemy(9999);
       const startAngle = target ? Math.atan2(target.y - this.cy, target.x - this.cx) - 0.55 : -Math.PI * 0.75;
       this.laserFx = {
         active: true,
@@ -619,6 +760,7 @@ export class BattleEngine {
         const tgt = targets.length > 0 ? targets[i % targets.length] : null;
         p.active = true;
         p.kind = 'missile';
+        p.evoTier = 0;
         p.x = this.cx;
         p.y = this.cy;
         p.px = this.cx;
@@ -658,7 +800,6 @@ export class BattleEngine {
     const isEliteWave = !isBossWave && w % 5 === 0;
     this.waveTotalToSpawn = isBossWave ? Math.max(5, Math.floor(getWaveEnemyCount(w) * 0.48)) + 1 : getWaveEnemyCount(w);
     this.spawnTimer = 0.35;
-    this.waveBannerTimer = 2.0;
 
     if (isBossWave) {
       this.bossWarningTimer = 2.6;
@@ -667,9 +808,9 @@ export class BattleEngine {
       const bossCycle = (Math.floor(w / 10) - 1) % 3;
       const names = ['GOLIATH DREADNOUGHT', 'VALKYRIE CARRIER', 'AEGIS BEHEMOTH'];
       this.activeBossName = names[bossCycle];
-      this.cb.onToast(`⚠ MEGA BOSS INBOUND: ${this.activeBossName}!`, 'warn');
+      this.cb.onToast(`⚠ MEGA BOSS: ${this.activeBossName}!`, 'warn');
     } else if (isEliteWave) {
-      this.cb.onToast(`⚡ ELITE SQUADRON DETECTED — WAVE ${w}!`, 'gold');
+      this.cb.onToast(`⚡ ELITE SQUADRON — WAVE ${w}!`, 'gold');
       audioEngine.playIntroRadarPing();
     }
   }
@@ -679,17 +820,37 @@ export class BattleEngine {
     this.cloudOffset += dt * 11;
     this.radarAngle = (this.radarAngle + dt * 0.85) % (Math.PI * 2);
 
-    // Update Damped Springs (locked smooth motion)
     this.recoilSpring.update(realDt);
     this.coreScaleSpring.update(realDt);
 
     if (this.shakeMag > 0) this.shakeMag = Math.max(0, this.shakeMag - realDt * 24);
-    if (this.waveBannerTimer > 0) this.waveBannerTimer = Math.max(0, this.waveBannerTimer - realDt);
     if (this.bossWarningTimer > 0) this.bossWarningTimer = Math.max(0, this.bossWarningTimer - realDt);
     if (this.overdriveTimer > 0) this.overdriveTimer = Math.max(0, this.overdriveTimer - dt);
+    if (this.thermalTimer > 0) this.thermalTimer = Math.max(0, this.thermalTimer - dt);
     if (this.muzzleFlash > 0) this.muzzleFlash = Math.max(0, this.muzzleFlash - dt * 14);
     if (this.shieldPulse > 0) this.shieldPulse = Math.max(0, this.shieldPulse - dt * 4);
+    if (this.repairFlash > 0) this.repairFlash = Math.max(0, this.repairFlash - realDt * 2.5);
     if (this.shieldHitCooldown > 0) this.shieldHitCooldown = Math.max(0, this.shieldHitCooldown - dt);
+
+    if (this.streakTimer > 0) {
+      this.streakTimer -= dt;
+      if (this.streakTimer <= 0) this.killStreak = 0;
+    }
+
+    // Low-HP Bastion Core warning sparks (<35% HP)
+    if (this.hp < this.maxHp * 0.35 && Math.random() < 0.16) {
+      const a = Math.random() * Math.PI * 2;
+      this.spawnParticle(
+        this.cx + Math.cos(a) * 18 * this.arenaScale,
+        this.cy + Math.sin(a) * 18 * this.arenaScale,
+        Math.cos(a) * 45,
+        Math.sin(a) * 45,
+        2.5,
+        0.26,
+        '#F59E0B',
+        'spark'
+      );
+    }
 
     for (const sr of this.shieldRipples) {
       if (!sr.active) continue;
@@ -697,7 +858,12 @@ export class BattleEngine {
       if (sr.life <= 0) sr.active = false;
     }
 
-    // Shield recharge
+    for (const ba of this.bounceArcs) {
+      if (!ba.active) continue;
+      ba.life -= realDt;
+      if (ba.life <= 0) ba.active = false;
+    }
+
     if (this.shieldHitCooldown <= 0 && this.shield < this.maxShield) {
       this.shield = Math.min(this.maxShield, this.shield + this.maxShield * 0.14 * dt);
     }
@@ -733,7 +899,6 @@ export class BattleEngine {
       }
     }
 
-    // Wave spawning (Boss on W10/20/30..., Elite Commander on W5/15/25...)
     if (this.waveSpawned < this.waveTotalToSpawn) {
       this.spawnTimer -= dt;
       if (this.spawnTimer <= 0) {
@@ -746,11 +911,11 @@ export class BattleEngine {
       }
     }
 
-    // Primary Fortress Turret firing
-    const fireRate = this.getStatValue('fire_rate') * (this.overdriveTimer > 0 ? 1.85 : 1);
+    const fireBoost = (this.overdriveTimer > 0 ? 1.85 : 1) * (this.thermalTimer > 0 ? 1.65 : 1);
+    const fireRate = this.getStatValue('fire_rate') * fireBoost;
     this.fireTimer -= dt;
     const range = this.getRangePx();
-    const primaryTarget = this.findNearestEnemy(range);
+    const primaryTarget = this.findPriorityEnemy(range);
     if (primaryTarget) {
       const desiredAngle = Math.atan2(primaryTarget.y - this.cy, primaryTarget.x - this.cx);
       let diff = desiredAngle - this.turretAngle;
@@ -784,14 +949,14 @@ export class BattleEngine {
     if (droneCount > 0) {
       this.droneOrbitAngle += dt * 1.45;
       const droneLv = Math.max(1, this.save.superWeaponLevels.defense_drones || 1);
-      const orbitR = 54 * this.arenaScale;
+      const orbitR = 56 * this.arenaScale;
       for (let i = 0; i < droneCount; i++) {
         this.droneFireTimers[i] -= dt;
         if (this.droneFireTimers[i] <= 0) {
           const ang = this.droneOrbitAngle + (i * Math.PI * 2) / droneCount;
           const dx = this.cx + Math.cos(ang) * orbitR;
           const dy = this.cy + Math.sin(ang) * orbitR;
-          const tgt = this.findNearestEnemy(range * 1.05);
+          const tgt = this.findPriorityEnemy(range * 1.05);
           if (tgt) {
             this.droneFireTimers[i] = Math.max(0.30, 0.84 - droneLv * 0.08);
             this.spawnProjectile(dx, dy, tgt, this.getStatValue('damage') * (0.48 + droneLv * 0.14), false, 6, 0, 'drone');
@@ -826,7 +991,7 @@ export class BattleEngine {
       if (this.laserFx.life <= 0) this.laserFx.active = false;
     }
 
-    // Update Enemies
+    // Update Enemies (including Attack Telegraph & Boss Exposed Weak-Point!)
     let activeEnemyCount = 0;
     let foundBoss = false;
     const coreRadius = 32 * this.arenaScale;
@@ -839,6 +1004,7 @@ export class BattleEngine {
       en.spawnAge += realDt;
       en.animTime += dt * (en.isBoss ? 3.8 : 9.2);
       if (en.hitFlash > 0) en.hitFlash = Math.max(0, en.hitFlash - dt * 8);
+      if (en.exposedTimer > 0) en.exposedTimer = Math.max(0, en.exposedTimer - dt);
       if (en.stunTimer > 0) {
         en.stunTimer = Math.max(0, en.stunTimer - dt);
         continue;
@@ -851,7 +1017,6 @@ export class BattleEngine {
       const ny = dy / dist;
       en.angle = Math.atan2(ny, nx);
 
-      // Sleek thruster trails behind fast flyers!
       if ((en.type === 'fast_striker' || en.type === 'scout_drone') && Math.random() < 0.35) {
         this.spawnParticle(
           en.x - Math.cos(en.angle) * en.radius * 0.85,
@@ -865,24 +1030,32 @@ export class BattleEngine {
         );
       }
 
-      // Boss special tactical abilities
+      // Boss special attack + 0.65s Telegraph + 3.5s Weak-Point Exposed Window!
       if (en.isBoss) {
-        en.specialCd -= dt;
-        if (en.specialCd <= 0) {
-          if (en.type === 'boss_valkyrie') {
-            en.specialCd = 5.0;
-            this.spawnMiniDroneFromBoss(en.x - 16, en.y);
-            this.spawnMiniDroneFromBoss(en.x + 16, en.y);
-          } else if (en.type === 'boss_aegis') {
-            en.specialCd = 6.0;
-            en.shield = Math.min(en.maxShield, en.shield + en.maxShield * 0.38);
-            this.spawnRing(en.x, en.y, '#06B6D4', en.radius + 20);
-            audioEngine.playShieldOnline();
-          } else if (en.type === 'boss_goliath') {
-            en.specialCd = 3.5;
-            this.fireEnemyShell(en, -0.18);
-            this.fireEnemyShell(en, 0);
-            this.fireEnemyShell(en, 0.18);
+        if (en.telegraphTimer > 0) {
+          en.telegraphTimer -= dt;
+          if (en.telegraphTimer <= 0) {
+            if (en.type === 'boss_goliath') {
+              this.fireEnemyShell(en, -0.18);
+              this.fireEnemyShell(en, 0);
+              this.fireEnemyShell(en, 0.18);
+            } else if (en.type === 'boss_valkyrie') {
+              this.spawnMiniDroneFromBoss(en.x - 16, en.y);
+              this.spawnMiniDroneFromBoss(en.x + 16, en.y);
+            } else if (en.type === 'boss_aegis') {
+              en.shield = Math.min(en.maxShield, en.shield + en.maxShield * 0.34);
+              this.spawnRing(en.x, en.y, '#06B6D4', en.radius + 20);
+              audioEngine.playShieldOnline();
+            }
+            // Reactor opens after special attack: 3.5s EXPOSED (+50% Damage Taken!)
+            en.exposedTimer = 3.5;
+            this.spawnFloatingText(en.x, en.y - en.radius - 14, 'CORE EXPOSED +50%!', '#FBBF24', 1.15);
+          }
+        } else {
+          en.specialCd -= dt;
+          if (en.specialCd <= 0) {
+            en.specialCd = en.type === 'boss_goliath' ? 4.2 : en.type === 'boss_valkyrie' ? 5.4 : 6.2;
+            en.telegraphTimer = 0.65;
           }
         }
       }
@@ -894,12 +1067,22 @@ export class BattleEngine {
       } else {
         en.x += en.vx * dt;
         en.y += en.vy * dt;
-        en.attackCd -= dt;
-        if (en.attackCd <= 0) {
-          if (en.type === 'siege_artillery') {
-            en.attackCd = 2.35;
-            this.fireEnemyShell(en, 0);
+        if (en.type === 'siege_artillery') {
+          if (en.telegraphTimer > 0) {
+            en.telegraphTimer -= dt;
+            if (en.telegraphTimer <= 0) {
+              this.fireEnemyShell(en, 0);
+              en.attackCd = 2.4;
+            }
           } else {
+            en.attackCd -= dt;
+            if (en.attackCd <= 0) {
+              en.telegraphTimer = 0.60;
+            }
+          }
+        } else {
+          en.attackCd -= dt;
+          if (en.attackCd <= 0) {
             en.attackCd = en.isBoss ? 1.1 : 0.92;
             this.damageFortress(en.atk, en.isBoss, en, Math.atan2(en.y - this.cy, en.x - this.cx));
           }
@@ -924,7 +1107,7 @@ export class BattleEngine {
       p.py = p.y;
 
       if (p.kind === 'missile') {
-        const tgt = this.findEnemyById(p.targetId) || this.findNearestEnemy(9999);
+        const tgt = this.findEnemyById(p.targetId) || this.findPriorityEnemy(9999);
         if (tgt) {
           p.targetId = tgt.id;
           const desired = Math.atan2(tgt.y - p.y, tgt.x - p.x);
@@ -950,7 +1133,7 @@ export class BattleEngine {
         if (dCore <= coreRadius + 8) {
           p.active = false;
           this.spawnExplosion(p.x, p.y, false);
-          this.damageFortress(p.damage, false, null, Math.atan2(p.y - this.cy, p.x - this.cx));
+          this.damageFortress(p.damage, false, null, Math.atan2(p.y - this.cy, p.x - this.cx), 'artillery');
         }
         continue;
       }
@@ -976,9 +1159,10 @@ export class BattleEngine {
           } else {
             this.damageEnemy(en, p.damage, p.isCrit, p.knockback);
             if (p.bouncesLeft > 0) {
-              const next = this.findNearestEnemy(140 * this.arenaScale, en.x, en.y, p.hitIds);
+              const next = this.findNearestEnemy(145 * this.arenaScale, en.x, en.y, p.hitIds);
               if (next) {
                 p.bouncesLeft--;
+                this.spawnBounceArc(en.x, en.y, next.x, next.y);
                 const ang = Math.atan2(next.y - p.y, next.x - p.x);
                 const spd = 440 * this.arenaScale;
                 p.vx = Math.cos(ang) * spd;
@@ -999,7 +1183,6 @@ export class BattleEngine {
       }
     }
 
-    // Update Particles, Floating Text & Arcing HUD Pickups
     for (const pt of this.particles) {
       if (!pt.active) continue;
       pt.life -= pt.kind === 'scorch' ? realDt : dt;
@@ -1053,6 +1236,7 @@ export class BattleEngine {
     this.runCoins += waveCoins;
     this.save.coins += waveCoins;
     this.save.stats.totalCoinsEarned += waveCoins;
+    this.cb.onBountyEvent?.('waves', 1);
 
     if (this.wave > (this.save.bestWavePerTier[this.save.selectedTier] || 1)) {
       this.save.bestWavePerTier[this.save.selectedTier] = this.wave;
@@ -1088,6 +1272,14 @@ export class BattleEngine {
     this.cb.onWaveCleared(clearedWave, freeUpgName);
     this.cb.onSaveRequested();
     this.beginWave(clearedWave + 1);
+
+    // Every 5th wave (W5, W15, W25, ...): Offer Tactical Perk 1-of-3 choice!
+    if (clearedWave % 5 === 0 && clearedWave % 10 !== 0 && this.cb.onOfferTacticalPerks) {
+      const pool = [...TACTICAL_PERKS].sort(() => Math.random() - 0.5).slice(0, 3);
+      this.paused = true;
+      this.cb.onOfferTacticalPerks(pool, clearedWave);
+    }
+
     this.emitHud();
   }
 
@@ -1111,12 +1303,38 @@ export class BattleEngine {
     }
   }
 
+  private sortByPriority(list: EnemyEntity[]): EnemyEntity[] {
+    const p = this.targetPriority;
+    return list.sort((a, b) => {
+      if (p === 'boss') {
+        if (a.isBoss !== b.isBoss) return a.isBoss ? -1 : 1;
+        if (a.isElite !== b.isElite) return a.isElite ? -1 : 1;
+        return b.hp - a.hp;
+      }
+      if (p === 'fast') {
+        return b.speed - a.speed;
+      }
+      if (p === 'strong') {
+        return b.hp + b.shield - (a.hp + a.shield);
+      }
+      return Math.hypot(a.x - this.cx, a.y - this.cy) - Math.hypot(b.x - this.cx, b.y - this.cy);
+    });
+  }
+
+  private findPriorityEnemy(maxDist: number): EnemyEntity | null {
+    const candidates = this.enemies.filter(
+      (e) => e.active && Math.hypot(e.x - this.cx, e.y - this.cy) - e.radius <= maxDist
+    );
+    if (candidates.length === 0) return null;
+    this.sortByPriority(candidates);
+    return candidates[0];
+  }
+
   private firePrimarySalvo(range: number): void {
     const multiCount = Math.floor(this.getStatValue('multi_shot'));
-    const candidates = this.enemies
-      .filter((e) => e.active && Math.hypot(e.x - this.cx, e.y - this.cy) <= range + e.radius)
-      .sort((a, b) => Math.hypot(a.x - this.cx, a.y - this.cy) - Math.hypot(b.x - this.cx, b.y - this.cy));
-
+    const candidates = this.sortByPriority(
+      this.enemies.filter((e) => e.active && Math.hypot(e.x - this.cx, e.y - this.cy) <= range + e.radius)
+    );
     if (candidates.length === 0) return;
 
     const baseDmg = this.getStatValue('damage');
@@ -1145,7 +1363,6 @@ export class BattleEngine {
       this.spawnProjectile(muzzleX, muzzleY, target, dmg, isCrit, kb, bounces, 'bullet');
     }
 
-    // Eject spinning brass shell casing sideways from turret breech!
     const sideAng = this.turretAngle + Math.PI * 0.5 + (Math.random() - 0.5) * 0.4;
     const ejectSpd = (55 + Math.random() * 35) * this.arenaScale;
     this.spawnParticle(
@@ -1180,6 +1397,7 @@ export class BattleEngine {
     const spd = (kind === 'bullet' ? 490 : 410) * this.arenaScale;
     p.active = true;
     p.kind = kind;
+    p.evoTier = kind === 'bullet' ? this.getProjectileEvoTier() : 0;
     p.x = x;
     p.y = y;
     p.px = x;
@@ -1203,6 +1421,7 @@ export class BattleEngine {
     const spd = 152 * this.arenaScale;
     p.active = true;
     p.kind = 'enemy_shell';
+    p.evoTier = 0;
     p.x = en.x;
     p.y = en.y;
     p.px = en.x;
@@ -1334,7 +1553,9 @@ export class BattleEngine {
     en.hitFlash = 0;
     en.stunTimer = 0;
     en.attackCd = 0.5;
-    en.specialCd = 3.0;
+    en.specialCd = 2.8;
+    en.telegraphTimer = 0;
+    en.exposedTimer = 0;
     en.cashValue = Math.max(1, Math.round(baseCash * cashMult));
 
     if (isBoss) {
@@ -1369,6 +1590,8 @@ export class BattleEngine {
     en.stunTimer = 0;
     en.attackCd = 0.5;
     en.specialCd = 99;
+    en.telegraphTimer = 0;
+    en.exposedTimer = 0;
     en.cashValue = Math.max(1, Math.round(getCashPerKill(this.wave, this.getStatValue('cash_kill'), false) * 0.6));
     this.spawnRing(en.x, en.y, '#F59E0B', 20);
   }
@@ -1377,7 +1600,17 @@ export class BattleEngine {
     let dmg = rawDmg;
     if (en.isBoss) {
       const bossLab = 1 + (this.save.labLevels['boss_hunter'] || 0) * 0.22;
-      dmg *= bossLab;
+      dmg *= bossLab * (1 + this.perkBonuses.boss_dmg);
+      if (en.exposedTimer > 0) {
+        dmg *= 1.5; // +50% Weak-Point Exposed bonus!
+      }
+    }
+
+    if (isCrit) {
+      this.cb.onBountyEvent?.('crits', 1);
+      if (this.thermalTimer <= 0) {
+        this.overcharge = Math.min(100, this.overcharge + 2.2);
+      }
     }
 
     let hitShield = false;
@@ -1388,7 +1621,6 @@ export class BattleEngine {
       en.shield -= absorbed;
       dmg -= absorbed;
       if (hadShield && en.shield <= 0) {
-        // Shield shatter burst!
         this.spawnRing(en.x, en.y, '#38BDF8', en.radius * 1.9);
         for (let i = 0; i < 6; i++) {
           const a = (i / 6) * Math.PI * 2;
@@ -1410,8 +1642,8 @@ export class BattleEngine {
     }
 
     if (this.save.settings.damageNumbers) {
-      const col = hitShield ? '#38BDF8' : isCrit ? '#FBBF24' : '#FFFFFF';
-      const label = isCrit ? `${formatNumber(rawDmg)}!` : formatNumber(rawDmg);
+      const col = hitShield ? '#38BDF8' : en.exposedTimer > 0 ? '#FDE047' : isCrit ? '#FBBF24' : '#FFFFFF';
+      const label = isCrit || en.exposedTimer > 0 ? `${formatNumber(rawDmg)}!` : formatNumber(rawDmg);
       this.spawnFloatingText(en.x + (Math.random() - 0.5) * 14, en.y - en.radius, label, col, isCrit ? 1.24 : 0.96);
     }
 
@@ -1442,6 +1674,19 @@ export class BattleEngine {
     this.waveKilled++;
     this.runKills++;
     this.save.stats.totalKills += 1;
+    this.cb.onBountyEvent?.('kills', 1);
+
+    // Update Kill-Streak & Core Overcharge!
+    this.killStreak += 1;
+    this.streakTimer = 3.2;
+    if (this.thermalTimer <= 0) {
+      const prev = this.overcharge;
+      this.overcharge = Math.min(100, this.overcharge + (en.isBoss ? 40 : en.isElite ? 16 : 4.5));
+      if (prev < 100 && this.overcharge >= 100) {
+        audioEngine.playShieldOnline();
+        this.cb.onToast('⚡ CORE OVERCHARGE READY! Tap Bastion Core!', 'gold');
+      }
+    }
 
     this.cash += en.cashValue;
     this.spawnExplosion(en.x, en.y, en.isBoss);
@@ -1454,7 +1699,6 @@ export class BattleEngine {
     if (en.isBoss) {
       this.runBosses++;
       this.save.stats.bossesDefeated += 1;
-      // Juicy AAA Boss-Kill Hit-Stop + Chained Secondary Explosions!
       this.hitStopTimer = 0.038;
       for (let i = 0; i < 3; i++) {
         this.spawnExplosion(en.x + (Math.random() - 0.5) * 44, en.y + (Math.random() - 0.5) * 44, false);
@@ -1489,10 +1733,29 @@ export class BattleEngine {
     }
   }
 
-  private damageFortress(rawAtk: number, fromBoss: boolean, attacker: EnemyEntity | null, hitAngle: number): void {
+  private damageFortress(
+    rawAtk: number,
+    fromBoss: boolean,
+    attacker: EnemyEntity | null,
+    hitAngle: number,
+    forcedCat?: KillerCategory
+  ): void {
     const armorPct = this.getStatValue('armor') / 100;
     let dmg = Math.max(1, rawAtk * (1 - armorPct));
     this.shieldHitCooldown = 2.6;
+
+    if (forcedCat) {
+      this.lastKillerCategory = forcedCat;
+    } else if (fromBoss) {
+      this.lastKillerCategory = 'boss';
+    } else if (attacker) {
+      this.lastKillerCategory =
+        attacker.type === 'fast_striker' || attacker.type === 'scout_drone'
+          ? 'swarm'
+          : attacker.type === 'siege_artillery'
+            ? 'artillery'
+            : 'heavy';
+    }
 
     const thornsPct = this.getStatValue('thorns') / 100;
     if (attacker && attacker.active && thornsPct > 0) {
@@ -1536,6 +1799,18 @@ export class BattleEngine {
     sr.maxLife = 0.34;
   }
 
+  private spawnBounceArc(x1: number, y1: number, x2: number, y2: number): void {
+    const ba = this.bounceArcs.find((a) => !a.active);
+    if (!ba) return;
+    ba.active = true;
+    ba.x1 = x1;
+    ba.y1 = y1;
+    ba.x2 = x2;
+    ba.y2 = y2;
+    ba.life = 0.18;
+    ba.maxLife = 0.18;
+  }
+
   private triggerShockwaveBurst(radius: number, dmg: number, stun: boolean): void {
     this.spawnRing(this.cx, this.cy, stun ? '#06B6D4' : '#38BDF8', radius);
     this.spawnRing(this.cx, this.cy, '#FFFFFF', radius * 0.65);
@@ -1569,6 +1844,7 @@ export class BattleEngine {
     const pod = this.supplyPod;
     pod.active = false;
     this.save.stats.supplyPodsCollected += 1;
+    this.cb.onBountyEvent?.('pods', 1);
     audioEngine.playUpgradeClank();
     nativeService.haptic(false, this.save.settings.haptics);
     this.spawnRing(pod.x, pod.y, '#10B981', 48 * this.arenaScale);
@@ -1577,12 +1853,12 @@ export class BattleEngine {
     if (pod.rewardKind === 'overdrive') {
       this.overdriveTimer = 30;
       this.spawnFloatingText(pod.x, pod.y, 'OVERDRIVE 30s!', '#FBBF24', 1.3);
-      this.cb.onToast('SUPPLY POD: 30s OVERDRIVE FRENZY (+85% Fire Rate & +50% Cash)!', 'gold');
+      this.cb.onToast('SUPPLY POD: 30s OVERDRIVE (+85% Fire Rate & +50% Cash)!', 'gold');
     } else {
       const burst = Math.round(getWaveClearCash(this.wave, this.getStatValue('wave_bonus')) * 1.65);
       this.cash += burst;
       this.spawnFloatingText(pod.x, pod.y, `+$${formatNumber(burst)}`, '#10B981', 1.3);
-      this.cb.onToast(`SUPPLY POD: +$${formatNumber(burst)} Tactical Cash!`, 'info');
+      this.cb.onToast(`SUPPLY POD: +$${formatNumber(burst)} Cash!`, 'info');
     }
     this.emitHud();
   }
@@ -1608,14 +1884,9 @@ export class BattleEngine {
       const a = Math.random() * Math.PI * 2;
       const spd = (45 + Math.random() * (isBoss ? 165 : 95)) * this.arenaScale;
       this.spawnParticle(
-        x,
-        y,
-        Math.cos(a) * spd,
-        Math.sin(a) * spd,
-        isBoss ? 4.8 : 3.0,
-        0.40 + Math.random() * 0.28,
-        i % 2 === 0 ? '#F97316' : '#334155',
-        'debris'
+        x, y, Math.cos(a) * spd, Math.sin(a) * spd,
+        isBoss ? 4.8 : 3.0, 0.40 + Math.random() * 0.28,
+        i % 2 === 0 ? '#F97316' : '#334155', 'debris'
       );
     }
   }
@@ -1738,7 +2009,8 @@ export class BattleEngine {
   public getSnapshot(): BattleSnapshot {
     const boss = this.findEnemyById(this.activeBossId);
     const dmg = this.getStatValue('damage');
-    const fr = this.getStatValue('fire_rate') * (this.overdriveTimer > 0 ? 1.85 : 1);
+    const fireBoost = (this.overdriveTimer > 0 ? 1.85 : 1) * (this.thermalTimer > 0 ? 1.65 : 1);
+    const fr = this.getStatValue('fire_rate') * fireBoost;
     const cc = this.getStatValue('crit_chance') / 100;
     const cm = this.getStatValue('crit_mult');
     const multi = Math.floor(this.getStatValue('multi_shot'));
@@ -1762,6 +2034,7 @@ export class BattleEngine {
       bossActive: Boolean(boss),
       bossName: boss ? this.activeBossName : '',
       bossHpRatio: boss ? Math.max(0, (boss.hp + boss.shield) / Math.max(1, boss.maxHp + boss.maxShield)) : 0,
+      bossExposed: Boolean(boss && boss.exposedTimer > 0),
       cash: this.cash,
       runCoins: this.runCoins,
       runBlueprints: this.runBlueprints,
@@ -1771,6 +2044,11 @@ export class BattleEngine {
       maxShield: this.maxShield,
       dps,
       overdriveLeft: this.overdriveTimer,
+      overchargePct: Math.round(this.overcharge),
+      thermalActiveLeft: this.thermalTimer,
+      killStreak: this.killStreak,
+      targetPriority: this.targetPriority,
+      activePerksCount: this.activePerksCount,
       weaponCooldowns: { ...this.weaponCds },
       weaponMaxCooldowns: maxCds,
       upgradeLevels: { ...this.upgradeLevels },
@@ -1816,7 +2094,7 @@ export class BattleEngine {
       ctx.fillRect(0, 0, this.width, this.height);
     }
 
-    // 2. Ground Scorch Craters (rendered directly on plateau under units!)
+    // 2. Ground Scorch Craters
     for (const pt of this.particles) {
       if (!pt.active || pt.kind !== 'scorch') continue;
       const alpha = clamp01(pt.life / pt.maxLife) * 0.42;
@@ -1838,23 +2116,23 @@ export class BattleEngine {
     }
     ctx.restore();
 
-    // 4. Tactical Engagement Range Ring + Live Rotating Radar Sweep!
+    // 4. Tactical Engagement Range Ring + Kill-Streak Overclock Glow + Radar Sweep
     const range = this.getRangePx();
+    const hotMode = this.overdriveTimer > 0 || this.thermalTimer > 0 || this.killStreak >= 25;
     ctx.save();
-    ctx.strokeStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.65)' : 'rgba(14, 165, 233, 0.46)';
-    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = hotMode ? 'rgba(245, 158, 11, 0.72)' : 'rgba(14, 165, 233, 0.48)';
+    ctx.lineWidth = hotMode ? 2.4 : 1.8;
     ctx.setLineDash([9, 6]);
     ctx.beginPath();
     ctx.arc(this.cx, this.cy, range, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.055)' : 'rgba(14, 165, 233, 0.045)';
+    ctx.fillStyle = hotMode ? 'rgba(245, 158, 11, 0.065)' : 'rgba(14, 165, 233, 0.045)';
     ctx.fill();
 
-    // Subtle rotating radar wedge
     const rGrad = ctx.createRadialGradient(this.cx, this.cy, 20, this.cx, this.cy, range);
     rGrad.addColorStop(0, 'rgba(56, 189, 248, 0.0)');
-    rGrad.addColorStop(1, this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.14)' : 'rgba(56, 189, 248, 0.12)');
+    rGrad.addColorStop(1, hotMode ? 'rgba(245, 158, 11, 0.16)' : 'rgba(56, 189, 248, 0.12)');
     ctx.fillStyle = rGrad;
     ctx.beginPath();
     ctx.moveTo(this.cx, this.cy);
@@ -1863,35 +2141,38 @@ export class BattleEngine {
     ctx.fill();
     ctx.restore();
 
-    // 5. Bastion Core Fortress + Modular Attachments + Spring Tweens
+    // 5. Bastion Core Fortress + Overcharge Arc + Attachments
     this.renderFortress(ctx);
 
-    // 6. Enemies, Elites & Mega Bosses
+    // 6. Enemies, Telegraphs & Mega Bosses
     this.renderEnemies(ctx);
 
-    // 7. Orbital Railgun Laser Sweep
+    // 7. Electric Bounce Shot Lightning Arcs
+    this.renderBounceArcs(ctx);
+
+    // 8. Orbital Railgun Laser Sweep
     if (this.laserFx.active) {
       this.renderOrbitalLaser(ctx);
     }
 
-    // 8. Projectiles & Luminous Trails
+    // 9. Evolved Projectiles & Trails
     this.renderProjectiles(ctx);
 
-    // 9. Particles, Shell Casings, Rings & 4-Frame Explosions
+    // 10. Particles, Shell Casings, Rings & Explosions
     this.renderParticles(ctx);
 
-    // 10. Supply Air-Drop Pod
+    // 11. Supply Air-Drop Pod
     if (this.supplyPod.active) {
       this.renderSupplyPod(ctx);
     }
 
-    // 11. Arcing Coins / Cash / Blueprints
+    // 12. Arcing Coins / Cash / Blueprints
     this.renderArcPickups(ctx);
 
-    // 12. Floating Damage / Crit Numbers
+    // 13. Floating Damage / Crit Numbers
     this.renderFloatingTexts(ctx);
 
-    // 13. Boss Warning Strobe
+    // 14. Boss Warning Strobe
     if (this.bossWarningTimer > 0) {
       const pulse = 0.5 + 0.5 * Math.sin(this.bossWarningTimer * 18);
       ctx.fillStyle = `rgba(220, 38, 38, ${0.16 * pulse})`;
@@ -1911,7 +2192,7 @@ export class BattleEngine {
       ctx.font = `900 ${Math.round(14.5 * this.arenaScale)}px "Bahnschrift", system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`⚠ MEGA BOSS INBOUND: ${this.activeBossName}`, this.cx, this.height * 0.25);
+      ctx.fillText(`⚠ MEGA BOSS: ${this.activeBossName}`, this.cx, this.height * 0.25);
       ctx.restore();
     }
 
@@ -1924,11 +2205,26 @@ export class BattleEngine {
     const corePop = Math.max(0.85, Math.min(1.22, this.coreScaleSpring.value)) * breath;
     const baseSize = 74 * s * corePop;
 
-    // Ground contact shadow
     ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
     ctx.beginPath();
     ctx.ellipse(this.cx, this.cy + 5 * s, baseSize * 0.48, baseSize * 0.42, 0, 0, Math.PI * 2);
     ctx.fill();
+
+    // Core Overcharge Radial Arc (Fills 0..100% around fortress; glows gold when ready to TAP!)
+    const ocR = 52 * s;
+    const ocRatio = this.thermalTimer > 0 ? this.thermalTimer / 8.0 : this.overcharge / 100;
+    if (ocRatio > 0.02) {
+      ctx.save();
+      const ready = this.overcharge >= 100 || this.thermalTimer > 0;
+      const pulse = ready ? 0.65 + 0.35 * Math.sin(this.runElapsedSec * 12) : 0.72;
+      ctx.strokeStyle = ready ? `rgba(251, 191, 36, ${pulse})` : 'rgba(245, 158, 11, 0.55)';
+      ctx.lineWidth = ready ? 4.2 : 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, ocR, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * ocRatio);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Shockwave Ring Emitter attachment
     if ((this.upgradeLevels['shockwave'] || 0) > 0 || (this.save.superWeaponLevels.emp_shockwave || 0) > 0) {
@@ -1942,7 +2238,7 @@ export class BattleEngine {
       }
     }
 
-    // Core Fortress Chassis (Evolves Tier 1 -> 2 -> 3!)
+    // Core Fortress Chassis
     const tierIdx = this.getFortressVisualTier();
     if (this.atlas.fortressTiers) {
       ctx.drawImage(
@@ -1952,7 +2248,24 @@ export class BattleEngine {
       );
     }
 
-    // Side-mounted Homing Missile Pod
+    // Low-HP crimson warning pulse ring on Core
+    if (this.hp < this.maxHp * 0.35) {
+      const warn = 0.45 + 0.55 * Math.sin(this.runElapsedSec * 10);
+      ctx.strokeStyle = `rgba(239, 68, 68, ${warn * 0.85})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, 38 * s, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Repair shimmer glow
+    if (this.repairFlash > 0.05) {
+      ctx.fillStyle = `rgba(52, 211, 153, ${this.repairFlash * 0.25})`;
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, 44 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     if ((this.save.superWeaponLevels.missile_barrage || 0) > 0 && this.atlas.turrets) {
       const mSize = 32 * s * corePop;
       ctx.save();
@@ -1961,7 +2274,6 @@ export class BattleEngine {
       ctx.restore();
     }
 
-    // Side-mounted Railgun Laser Module
     if ((this.save.superWeaponLevels.orbital_laser || 0) > 0 && this.atlas.turrets) {
       const rSize = 34 * s * corePop;
       ctx.save();
@@ -1970,7 +2282,7 @@ export class BattleEngine {
       ctx.restore();
     }
 
-    // Primary Rotating Twin Autocannon with Spring Recoil!
+    // Primary Rotating Twin Autocannon
     ctx.save();
     ctx.translate(this.cx, this.cy);
     ctx.rotate(this.turretAngle + Math.PI / 2);
@@ -1980,10 +2292,10 @@ export class BattleEngine {
       ctx.drawImage(this.atlas.turrets, 0, 0, 192, 192, -tSize * 0.5, -tSize * 0.54 + recoilY, tSize, tSize);
     }
 
-    // Twin Muzzle Flashes + Directional Light Cone
     if (this.muzzleFlash > 0.05) {
       ctx.globalAlpha = this.muzzleFlash;
-      const mfCol = this.overdriveTimer > 0 ? '#FBBF24' : '#38BDF8';
+      const evo = this.getProjectileEvoTier();
+      const mfCol = this.thermalTimer > 0 || this.overdriveTimer > 0 || evo === 1 ? '#FBBF24' : evo === 2 ? '#E0F2FE' : '#38BDF8';
       for (const ox of [-6.2 * s, 6.2 * s]) {
         const cone = ctx.createRadialGradient(ox, -28 * s + recoilY, 2, ox, -36 * s + recoilY, 18 * s);
         cone.addColorStop(0, '#FFFFFF');
@@ -1997,7 +2309,7 @@ export class BattleEngine {
     }
     ctx.restore();
 
-    // Energy Shield Dome + Directional Impact Ripples!
+    // Energy Shield Dome + Directional Ripples
     if (this.shield > 0.5) {
       const ratio = Math.min(1, this.shield / Math.max(1, this.maxShield));
       const shR = 46 * s;
@@ -2010,7 +2322,6 @@ export class BattleEngine {
       ctx.fill();
       ctx.stroke();
 
-      // Localized bright arc ripples at the exact angle an enemy hit the shield!
       for (const sr of this.shieldRipples) {
         if (!sr.active) continue;
         const a = sr.life / sr.maxLife;
@@ -2023,10 +2334,32 @@ export class BattleEngine {
       ctx.restore();
     }
 
+    // "TAP CORE!" floating callout when Overcharge == 100%!
+    if (this.overcharge >= 100 && this.thermalTimer <= 0) {
+      const bob = Math.sin(this.runElapsedSec * 8) * 3;
+      const bw = 82 * s;
+      const bh = 19 * s;
+      const by = this.cy + 44 * s + bob;
+      ctx.save();
+      ctx.fillStyle = 'rgba(180, 83, 9, 0.95)';
+      ctx.strokeStyle = '#FDE68A';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(this.cx - bw * 0.5, by, bw, bh, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `900 ${Math.round(11 * s)}px "Bahnschrift", system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('⚡ TAP CORE!', this.cx, by + bh * 0.52);
+      ctx.restore();
+    }
+
     // Orbiting Defense Drones
     const droneCount = this.getActiveDroneCount();
     if (droneCount > 0) {
-      const orbitR = 56 * s;
+      const orbitR = 58 * s;
       const dSize = 27 * s;
       for (let i = 0; i < droneCount; i++) {
         const ang = this.droneOrbitAngle + (i * Math.PI * 2) / droneCount;
@@ -2050,14 +2383,44 @@ export class BattleEngine {
       const pop = Ease.outBack(clamp01(en.spawnAge * 3.8));
       const drawSize = en.radius * (en.isBoss ? 2.55 : 2.4) * pop;
 
+      // Attack Telegraph Laser Line (Siege Artillery & Mega Bosses!)
+      if (en.telegraphTimer > 0) {
+        const pulse = 0.45 + 0.55 * Math.sin(en.telegraphTimer * 35);
+        ctx.save();
+        ctx.strokeStyle = `rgba(239, 68, 68, ${0.85 * pulse})`;
+        ctx.lineWidth = en.isBoss ? 3.2 : 2.0;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(en.x, en.y);
+        ctx.lineTo(this.cx, this.cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // Ground target ring at Core
+        ctx.beginPath();
+        ctx.arc(this.cx, this.cy, (26 + en.telegraphTimer * 24) * this.arenaScale, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       // Ground shadow
       ctx.fillStyle = 'rgba(15, 23, 42, 0.25)';
       ctx.beginPath();
       ctx.ellipse(en.x, en.y + en.radius * 0.35, en.radius * 0.85 * pop, en.radius * 0.52 * pop, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Elite Golden Aura Ring
-      if (en.isElite) {
+      // Mega Boss Exposed Weak-Point Target Ring!
+      if (en.exposedTimer > 0) {
+        const ep = 0.55 + 0.45 * Math.sin(this.runElapsedSec * 18);
+        ctx.save();
+        ctx.strokeStyle = `rgba(250, 204, 21, ${ep})`;
+        ctx.lineWidth = 3.5;
+        ctx.setLineDash([8, 4]);
+        ctx.beginPath();
+        ctx.arc(en.x, en.y, en.radius + 9, this.runElapsedSec * 3, this.runElapsedSec * 3 + Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      } else if (en.isElite) {
         const ep = 0.6 + 0.4 * Math.sin(this.runElapsedSec * 8);
         ctx.strokeStyle = `rgba(251, 191, 36, ${0.7 * ep})`;
         ctx.lineWidth = 2.4;
@@ -2112,6 +2475,28 @@ export class BattleEngine {
     }
   }
 
+  private renderBounceArcs(ctx: CanvasRenderingContext2D): void {
+    for (const ba of this.bounceArcs) {
+      if (!ba.active) continue;
+      const a = ba.life / ba.maxLife;
+      const mx = (ba.x1 + ba.x2) * 0.5 + (Math.random() - 0.5) * 14;
+      const my = (ba.y1 + ba.y2) * 0.5 + (Math.random() - 0.5) * 14;
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(ba.x1, ba.y1);
+      ctx.lineTo(mx, my);
+      ctx.lineTo(ba.x2, ba.y2);
+      ctx.stroke();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   private renderOrbitalLaser(ctx: CanvasRenderingContext2D): void {
     const len = Math.max(this.width, this.height);
     const alpha = Math.min(1, this.laserFx.life / 0.35);
@@ -2149,8 +2534,20 @@ export class BattleEngine {
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(2 * this.arenaScale, -1.8 * this.arenaScale, 4.5 * this.arenaScale, 3.6 * this.arenaScale);
       } else {
-        ctx.strokeStyle = p.isCrit ? '#F59E0B' : p.kind === 'drone' ? '#22D3EE' : '#0EA5E9';
-        ctx.lineWidth = (p.isCrit ? 4.2 : 2.8) * this.arenaScale;
+        // Projectile Visual Evolution (Lv 0-9 Cyan -> Lv 10-24 Amber Plasma -> Lv 25+ Hyper-Rail Electric!)
+        const trailCol = p.isCrit
+          ? '#F59E0B'
+          : p.kind === 'drone'
+            ? '#22D3EE'
+            : p.evoTier === 2
+              ? '#E0F2FE'
+              : p.evoTier === 1
+                ? '#FB923C'
+                : '#0EA5E9';
+        const wMul = p.evoTier === 2 ? 1.35 : p.evoTier === 1 ? 1.18 : 1.0;
+
+        ctx.strokeStyle = trailCol;
+        ctx.lineWidth = (p.isCrit ? 4.2 : 2.8) * wMul * this.arenaScale;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(p.px, p.py);
@@ -2159,7 +2556,7 @@ export class BattleEngine {
 
         ctx.fillStyle = '#FFFFFF';
         ctx.beginPath();
-        ctx.arc(p.x, p.y, (p.isCrit ? 3.5 : 2.3) * this.arenaScale, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, (p.isCrit ? 3.5 : 2.3) * wMul * this.arenaScale, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();

@@ -1,4 +1,4 @@
-import { LAB_RESEARCHES } from '../config/economy';
+import { LAB_RESEARCHES, createBountyForIndex } from '../config/economy';
 import { OfflineReportData, SaveData } from '../types/game';
 
 const SAVE_KEY = 'bastion_core_save_v1';
@@ -30,6 +30,7 @@ export function createDefaultSave(): SaveData {
     claimedAchievements: [],
     dailyLastClaimDate: '',
     dailyStreak: 0,
+    bounty: createBountyForIndex(0),
     introSeen: false,
     onboardingDone: false,
     removeAdsOwned: false,
@@ -99,6 +100,7 @@ function mergeDefaults(loaded: Partial<SaveData>): SaveData {
     activeLabJobs: Array.isArray(loaded.activeLabJobs) ? loaded.activeLabJobs : [],
     superWeaponLevels: { ...def.superWeaponLevels, ...(loaded.superWeaponLevels || {}) },
     claimedAchievements: Array.isArray(loaded.claimedAchievements) ? loaded.claimedAchievements : [],
+    bounty: loaded.bounty && typeof loaded.bounty.target === 'number' ? { ...def.bounty, ...loaded.bounty } : def.bounty,
     settings: { ...def.settings, ...(loaded.settings || {}) },
     stats: { ...def.stats, ...(loaded.stats || {}) },
   };

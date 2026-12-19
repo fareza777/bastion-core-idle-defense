@@ -504,7 +504,164 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
+  gap: 6px;
   pointer-events: none;
+}
+
+.arena-left-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  pointer-events: auto;
+}
+
+.target-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--surface-pill);
+  border: 2px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 12.5px;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.25);
+}
+
+.target-btn:active {
+  transform: scale(0.94);
+}
+
+.streak-pill {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1.5px solid #fbbf24;
+  color: #fde68a;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.streak-pill.visible {
+  display: inline-flex;
+}
+
+/* Compact Single-Line Rolling Bounty Strip */
+.bounty-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px;
+  min-height: 29px;
+  border-radius: 8px;
+  background: var(--surface-pill);
+  border: 1.5px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.bounty-prog-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: rgba(14, 165, 233, 0.16);
+  transition: width 0.2s ease;
+  pointer-events: none;
+}
+
+.bounty-strip.ready {
+  border-color: var(--accent-amber);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);
+}
+
+.bounty-strip.ready .bounty-prog-bg {
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.bounty-label {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 900;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bounty-claim-btn {
+  position: relative;
+  z-index: 1;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent-amber);
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 900;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.bounty-claim-btn:disabled {
+  background: transparent;
+  color: var(--accent-amber);
+  cursor: default;
+  padding: 2px 4px;
+}
+
+/* Workshop 2x Milestone Progress Bar */
+.ws-mile-track {
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(100, 116, 139, 0.28);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.ws-mile-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #fbbf24);
+  transition: width 0.2s ease;
+}
+
+.baked-card.next-milestone {
+  filter: drop-shadow(0 0 5px rgba(245, 158, 11, 0.45));
+}
+
+.tactical-hint-box {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1.5px solid var(--accent-cyan);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.perk-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.perk-card:hover {
+  filter: brightness(1.06);
 }
 
 .overdrive-pill {
