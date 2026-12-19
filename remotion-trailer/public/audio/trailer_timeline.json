@@ -1,0 +1,36 @@
+{
+  "durationSec": 30.0,
+  "fps": 30,
+  "scenes": [
+    {
+      "id": "hook",
+      "startSec": 0.25,
+      "text": "One fortress. Endless mechanical waves. Can you hold the line?"
+    },
+    {
+      "id": "evolve",
+      "startSec": 4.9,
+      "text": "Upgrade your cannons in real time. Evolve your Bastion into an unstoppable citadel."
+    },
+    {
+      "id": "boss",
+      "startSec": 10.2,
+      "text": "Crush colossal dreadnoughts every ten waves with Orbital Lasers and Homing Missiles."
+    },
+    {
+      "id": "tactics",
+      "startSec": 15.8,
+      "text": "Pick tactical perks, switch target priority, and trigger Core Overcharge."
+    },
+    {
+      "id": "offline",
+      "startSec": 20.6,
+      "text": "Research tech twenty-four-seven offline. Conquer five biomes in Light or Dark mode."
+    },
+    {
+      "id": "cta",
+      "startSec": 25.5,
+      "text": "Bastion Core: Idle Defense. Download free on Google Play."
+    }
+  ]
+}

@@ -270,6 +270,8 @@ export class BattleEngine {
   private waveSpawned = 0;
   private waveKilled = 0;
   private spawnTimer = 0.4;
+  private waveClearBannerTimer = 0;
+  private waveClearBannerText = '';
   private bossWarningTimer = 0;
   private activeBossId = -1;
   private activeBossName = '';
@@ -825,6 +827,7 @@ export class BattleEngine {
 
     if (this.shakeMag > 0) this.shakeMag = Math.max(0, this.shakeMag - realDt * 24);
     if (this.bossWarningTimer > 0) this.bossWarningTimer = Math.max(0, this.bossWarningTimer - realDt);
+    if (this.waveClearBannerTimer > 0) this.waveClearBannerTimer = Math.max(0, this.waveClearBannerTimer - realDt);
     if (this.overdriveTimer > 0) this.overdriveTimer = Math.max(0, this.overdriveTimer - dt);
     if (this.thermalTimer > 0) this.thermalTimer = Math.max(0, this.thermalTimer - dt);
     if (this.muzzleFlash > 0) this.muzzleFlash = Math.max(0, this.muzzleFlash - dt * 14);
@@ -1264,6 +1267,8 @@ export class BattleEngine {
     }
 
     this.spawnFloatingText(this.cx, this.cy - 48 * this.arenaScale, `WAVE ${this.wave} CLEAR! +$${formatNumber(waveCash)}`, '#10B981', 1.25);
+    this.waveClearBannerTimer = 1.65;
+    this.waveClearBannerText = `WAVE ${this.wave} CLEARED  •  +$${formatNumber(waveCash)}`;
     this.spawnArcPickup(this.cx, this.cy - 20, 'coin');
     this.spawnRing(this.cx, this.cy, '#10B981', 105 * this.arenaScale);
     audioEngine.playCoin();
@@ -2056,8 +2061,128 @@ export class BattleEngine {
     };
   }
 
-  private emitHud(): void {
+  public emitHud(): void {
     this.cb.onHudTick(this.getSnapshot());
+  }
+
+  /** Demo/Store Capture Helper (ONLY invoked via ?demo=1 query param for marketing renders) */
+  public stageDemoScene(mode: 'action' | 'boss' | 'laser' | 'dusk'): void {
+    this.paused = false;
+    this.gameOver = false;
+    this.bossWarningTimer = 0;
+    this.waveClearBannerTimer = 0;
+    for (const e of this.enemies) e.active = false;
+    for (const p of this.projectiles) p.active = false;
+    for (const pt of this.particles) pt.active = false;
+    for (const ft of this.floatTexts) ft.active = false;
+    for (const pk of this.pickups) pk.active = false;
+
+    this.save.selectedTier = mode === 'dusk' ? 3 : 1;
+    this.save.workshopLevels['ws_damage'] = mode === 'action' ? 6 : 14;
+    this.save.workshopLevels['ws_hp'] = mode === 'action' ? 6 : 14;
+    this.save.workshopLevels['ws_shield'] = 9;
+    this.save.workshopLevels['ws_fire_rate'] = 10;
+    this.save.labLevels['drone_bay'] = 3;
+    this.save.superWeaponLevels = {
+      orbital_laser: 3,
+      missile_barrage: 2,
+      emp_shockwave: 2,
+      defense_drones: 2,
+    };
+    this.upgradeLevels['damage'] = mode === 'action' ? 12 : 26;
+    this.upgradeLevels['fire_rate'] = 14;
+    this.upgradeLevels['multi_shot'] = 4;
+    this.upgradeLevels['bounce_shot'] = 10;
+    this.upgradeLevels['shockwave'] = 5;
+    this.upgradeLevels['shield_regen'] = 12;
+    this.cash = mode === 'action' ? 1850 : 9420;
+    this.wave = mode === 'boss' ? 10 : mode === 'laser' ? 24 : mode === 'dusk' ? 32 : 14;
+    this.killStreak = mode === 'action' ? 28 : 42;
+    this.streakTimer = 99;
+    this.overcharge = mode === 'dusk' ? 100 : 78;
+    this.overdriveTimer = mode === 'action' ? 24 : 0;
+    this.recalcFortressVitals(true);
+
+    // Populate lively combat entities around fortress
+    const ringPts: Array<{ type: EnemyType; dx: number; dy: number; isBoss?: boolean; isElite?: boolean }> =
+      mode === 'boss'
+        ? [
+            { type: 'boss_goliath', dx: 0, dy: -115, isBoss: true },
+            { type: 'fast_striker', dx: -95, dy: -62 },
+            { type: 'fast_striker', dx: 98, dy: -54 },
+            { type: 'shielded_tank', dx: -85, dy: 55 },
+            { type: 'armored_crawler', dx: 88, dy: 64 },
+          ]
+        : [
+            { type: 'shielded_tank', dx: -92, dy: -75, isElite: true },
+            { type: 'fast_striker', dx: 84, dy: -88 },
+            { type: 'armored_crawler', dx: -102, dy: 34 },
+            { type: 'siege_artillery', dx: 105, dy: -22 },
+            { type: 'scout_drone', dx: -32, dy: -110 },
+            { type: 'scout_drone', dx: 52, dy: 82 },
+            { type: 'fast_striker', dx: -55, dy: 90 },
+          ];
+
+    ringPts.forEach((pt, idx) => {
+      const en = this.enemies[idx];
+      en.active = true;
+      en.id = 500 + idx;
+      en.type = pt.type;
+      en.isBoss = Boolean(pt.isBoss);
+      en.isElite = Boolean(pt.isElite);
+      en.x = this.cx + pt.dx * this.arenaScale;
+      en.y = this.cy + pt.dy * this.arenaScale;
+      en.vx = 0;
+      en.vy = 0;
+      en.angle = Math.atan2(this.cy - en.y, this.cx - en.x);
+      en.radius = (pt.isBoss ? 36 : pt.isElite ? 22 : 16) * this.arenaScale;
+      en.maxHp = pt.isBoss ? 12000 : 1200;
+      en.hp = en.maxHp * (pt.isBoss ? 0.62 : 0.58);
+      en.maxShield = pt.isBoss || pt.type === 'shielded_tank' ? en.maxHp * 0.35 : 0;
+      en.shield = en.maxShield * 0.6;
+      en.spawnAge = 2;
+      en.animTime = idx;
+      en.hitFlash = idx === 0 ? 0.5 : 0;
+      en.exposedTimer = pt.isBoss ? 3.0 : 0;
+      en.telegraphTimer = pt.type === 'siege_artillery' ? 0.45 : 0;
+      if (pt.isBoss) {
+        this.activeBossId = en.id;
+        this.activeBossName = 'GOLIATH DREADNOUGHT';
+      }
+    });
+
+    // Dramatic visual FX: explosions, floating crits, supply pod, missiles, bounce arc & laser!
+    this.spawnExplosion(this.cx + 76 * this.arenaScale, this.cy - 82 * this.arenaScale, false);
+    this.spawnExplosion(this.cx - 88 * this.arenaScale, this.cy - 68 * this.arenaScale, mode === 'boss');
+    this.spawnBounceArc(this.cx - 32 * this.arenaScale, this.cy - 110 * this.arenaScale, this.cx + 84 * this.arenaScale, this.cy - 88 * this.arenaScale);
+    this.spawnFloatingText(this.cx - 24 * this.arenaScale, this.cy - 98 * this.arenaScale, '4.8K!', '#FBBF24', 1.3);
+    this.spawnFloatingText(this.cx + 72 * this.arenaScale, this.cy - 78 * this.arenaScale, '2.1K', '#FFFFFF', 1.0);
+    if (mode === 'boss') {
+      this.spawnFloatingText(this.cx, this.cy - 148 * this.arenaScale, 'CORE EXPOSED +50%!', '#FDE047', 1.2);
+      this.triggerSuperWeapon('missile_barrage');
+      this.weaponCds.missile_barrage = 0;
+    }
+    if (mode === 'laser') {
+      this.laserFx = { active: true, angle: -Math.PI * 0.66, sweepRate: 0.4, life: 1.4, maxLife: 1.6, tickCd: 1, damagePerTick: 100 };
+    }
+    if (mode === 'action' || mode === 'dusk') {
+      this.supplyPod = {
+        active: true,
+        x: this.cx + 92 * this.arenaScale,
+        y: this.cy - 108 * this.arenaScale,
+        vx: 0,
+        vy: 0,
+        bobPhase: 1,
+        spawnAge: 2,
+        rewardKind: 'overdrive',
+      };
+    }
+
+    // Active tracers in flight
+    this.firePrimarySalvo(this.getRangePx());
+    this.step(0.08, 0.016);
+    this.render();
+    this.emitHud();
   }
 
   // ==================== RENDERING (AAA 60 FPS LAYERED VFX PIPELINE) ====================
@@ -2172,7 +2297,50 @@ export class BattleEngine {
     // 13. Floating Damage / Crit Numbers
     this.renderFloatingTexts(ctx);
 
-    // 14. Boss Warning Strobe
+    // 14. Overdrive / Thermal Overcharge Corner Energy Speedlines
+    if (this.overdriveTimer > 0 || this.thermalTimer > 0) {
+      const pulse = 0.55 + 0.45 * Math.sin(this.runElapsedSec * 14);
+      ctx.save();
+      ctx.strokeStyle = `rgba(251, 191, 36, ${0.26 * pulse})`;
+      ctx.lineWidth = 2.4;
+      for (let i = 0; i < 8; i++) {
+        const ang = (i / 8) * Math.PI * 2 + this.runElapsedSec * 0.4;
+        const r1 = Math.max(this.width, this.height) * 0.46;
+        const r2 = Math.max(this.width, this.height) * 0.62;
+        ctx.beginPath();
+        ctx.moveTo(this.cx + Math.cos(ang) * r1, this.cy + Math.sin(ang) * r1);
+        ctx.lineTo(this.cx + Math.cos(ang) * r2, this.cy + Math.sin(ang) * r2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 15. Wave Cleared Kinetic Ribbon
+    if (this.waveClearBannerTimer > 0 && this.bossWarningTimer <= 0) {
+      const t = 1 - this.waveClearBannerTimer / 1.65;
+      const enter = Ease.outExpo(clamp01(t * 4));
+      const exit = t > 0.72 ? clamp01((1 - t) / 0.28) : 1;
+      ctx.save();
+      ctx.globalAlpha = exit;
+      const y = this.height * 0.21 + (1 - enter) * -18;
+      const bw = Math.min(this.width * 0.76, 260 * this.arenaScale);
+      const bh = 28 * this.arenaScale;
+      ctx.fillStyle = 'rgba(6, 78, 59, 0.90)';
+      ctx.strokeStyle = '#34D399';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(this.cx - bw * 0.5, y - bh * 0.5, bw, bh, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ECFDF5';
+      ctx.font = `900 ${Math.round(12.5 * this.arenaScale)}px "Bahnschrift", system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(this.waveClearBannerText, this.cx, y + 1);
+      ctx.restore();
+    }
+
+    // 16. Boss Warning Strobe
     if (this.bossWarningTimer > 0) {
       const pulse = 0.5 + 0.5 * Math.sin(this.bossWarningTimer * 18);
       ctx.fillStyle = `rgba(220, 38, 38, ${0.16 * pulse})`;

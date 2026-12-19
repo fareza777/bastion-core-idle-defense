@@ -99,7 +99,7 @@ export class BastionApp {
   }
 
   private async boot(): Promise<void> {
-    // 1. Kick off asset preload + native services while Dual Splash plays!
+    const isDemo = new URLSearchParams(window.location.search).get('demo') === '1';
     const atlasPromise = loadSpriteAtlas();
     const nativePromise = nativeService.init({
       removeAdsOwned: this.save.removeAdsOwned,
@@ -111,7 +111,6 @@ export class BastionApp {
       },
     });
 
-    // Sync Google Play owned Remove Ads if installed on Android
     nativeService.syncOwnedPurchases().then((owned) => {
       if (owned && !this.save.removeAdsOwned) {
         this.save.removeAdsOwned = true;
@@ -120,15 +119,14 @@ export class BastionApp {
       }
     });
 
-    // 2. Run Sequential Dual Splash Screen:
-    //    Splash 1 = Bastion Core: Idle Defense -> Splash 2 = Official F7 Developer Brand Splash
-    await this.playDualSplash();
+    if (!isDemo) {
+      await this.playDualSplash();
+    }
 
     this.atlas = await atlasPromise;
     await nativePromise;
 
-    // 3. Play Cinematic Intro with English Commander Voice-Over on first launch!
-    if (!this.save.introSeen) {
+    if (!isDemo && !this.save.introSeen) {
       await playCinematicIntro(this.atlas, this.save.settings.muted, this.save.settings.sfxVolume);
       this.save.introSeen = true;
       persistSave(this.save);
@@ -187,13 +185,109 @@ export class BastionApp {
     }, 1000);
 
     // Show Onboarding (first run) or Offline Report (returning player)
-    if (!this.save.onboardingDone) {
+    if (isDemo) {
+      this.exposeDemoHook();
+    } else if (!this.save.onboardingDone) {
       this.openOnboardingModal(0);
     } else if (offlineReport) {
       this.openOfflineModal(offlineReport);
     } else if (this.canClaimDaily()) {
       this.openDailyModal();
     }
+  }
+
+  private exposeDemoHook(): void {
+    (window as unknown as Record<string, unknown>).__BASTION_DEMO__ = (preset: string) => {
+      this.closeModal();
+      this.save.coins = 14850;
+      this.save.blueprints = 14;
+      this.save.stats.highestWave = 54;
+      this.save.highestTierUnlocked = 4;
+      this.save.bestWavePerTier = { 1: 54, 2: 38, 3: 24, 4: 12 };
+      this.save.workshopLevels = {
+        ws_damage: 9,
+        ws_fire_rate: 10,
+        ws_crit: 10,
+        ws_hp: 24,
+        ws_shield: 12,
+        ws_knockback: 9,
+        ws_cash: 15,
+        ws_coins: 10,
+      };
+      this.save.labLevels = {
+        game_speed: 4,
+        drone_bay: 3,
+        forward_deploy: 3,
+        auto_upgrade: 3,
+        crit_mastery: 5,
+        coin_foundry: 6,
+      };
+      this.save.selectedSpeed = 3;
+      this.save.activeLabJobs = [
+        { labId: 'crit_mastery', targetLevel: 6, startedAt: Date.now() - 420000, durationSec: 1800 },
+        { labId: 'coin_foundry', targetLevel: 7, startedAt: Date.now() - 180000, durationSec: 2400 },
+        { labId: 'boss_hunter', targetLevel: 2, startedAt: Date.now() - 90000, durationSec: 1200 },
+      ];
+      this.save.bounty = { ...this.save.bounty, progress: this.save.bounty.target };
+
+      const setTab = (tab: ConsoleTab, msub?: MetaSubTab) => {
+        this.activeTab = tab;
+        if (msub) this.metaSubTab = msub;
+        document.querySelectorAll('#console-tabs .baked-tab').forEach((b) =>
+          b.classList.toggle('active', (b as HTMLElement).dataset.tab === tab)
+        );
+      };
+
+      if (preset === 'dark_dusk') {
+        this.save.settings.theme = 'dark';
+        this.applyTheme('dark');
+        setTab('offense');
+        this.engine.stageDemoScene('dusk');
+      } else if (preset === 'boss') {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('offense');
+        this.engine.stageDemoScene('boss');
+      } else if (preset === 'laser') {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('defense');
+        this.engine.stageDemoScene('laser');
+      } else if (preset === 'perks') {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('offense');
+        this.engine.stageDemoScene('action');
+        this.engine.paused = true;
+        this.openTacticalPerkModal(
+          [
+            { id: 'perk_crit', name: 'Precision Optics', effect: '+40% Crit Damage', iconIndex: 2, stat: 'crit_dmg', bonus: 0.4 },
+            { id: 'perk_kb', name: 'Kinetic Wall', effect: '+45% Knockback Force', iconIndex: 9, stat: 'knockback', bonus: 0.45 },
+            { id: 'perk_boss', name: 'Titan Breaker', effect: '+45% Boss Damage', iconIndex: 3, stat: 'boss_dmg', bonus: 0.45 },
+          ],
+          15
+        );
+      } else if (preset === 'workshop') {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('meta', 'workshop');
+        this.engine.stageDemoScene('action');
+      } else if (preset === 'lab') {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('meta', 'lab');
+        this.engine.stageDemoScene('laser');
+      } else {
+        this.save.settings.theme = 'light';
+        this.applyTheme('light');
+        setTab('offense');
+        this.engine.stageDemoScene('action');
+      }
+      this.engine.paused = true;
+      this.renderConsoleBody(true);
+      this.renderBountyStrip();
+      this.engine.emitHud();
+    };
   }
 
   private async playDualSplash(): Promise<void> {

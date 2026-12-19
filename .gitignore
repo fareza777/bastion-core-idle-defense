@@ -1,4 +1,5 @@
 node_modules/
+remotion-trailer/node_modules/
 dist/
 assets/raw/
 android/.gradle/
