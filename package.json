@@ -1,0 +1,30 @@
+{
+  "name": "bastion-core-idle-defense",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bastion Core: Idle Defense — High-craft 2D portrait idle fortress defense game by F7 Developer",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "sim:balance": "npx tsx scripts/balance_sim.ts",
+    "cap:sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor-community/admob": "^7.0.0",
+    "@capacitor/android": "^7.2.0",
+    "@capacitor/app": "^7.0.1",
+    "@capacitor/browser": "^7.0.1",
+    "@capacitor/core": "^7.2.0",
+    "@capacitor/haptics": "^7.0.1",
+    "@capacitor/share": "^7.0.1",
+    "@capacitor/status-bar": "^7.0.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.2.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.3.2"
+  }
+}

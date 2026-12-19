@@ -1,0 +1,98 @@
+{
+  "arena_bg_daylight": {
+    "w": 720,
+    "h": 960,
+    "cols": 1,
+    "rows": 1
+  },
+  "arena_bg_dusk": {
+    "w": 720,
+    "h": 960,
+    "cols": 1,
+    "rows": 1
+  },
+  "fortress_tiers_sheet": {
+    "w": 768,
+    "h": 256,
+    "cols": 3,
+    "rows": 1,
+    "cell": 256
+  },
+  "turrets_sheet": {
+    "w": 576,
+    "h": 384,
+    "cols": 3,
+    "rows": 2,
+    "cell": 192
+  },
+  "enemy_scout_drone": {
+    "w": 512,
+    "h": 128,
+    "cols": 4,
+    "rows": 1,
+    "cell": 128
+  },
+  "enemy_armored_crawler": {
+    "w": 512,
+    "h": 128,
+    "cols": 4,
+    "rows": 1,
+    "cell": 128
+  },
+  "enemy_fast_striker": {
+    "w": 512,
+    "h": 128,
+    "cols": 4,
+    "rows": 1,
+    "cell": 128
+  },
+  "enemy_shielded_tank": {
+    "w": 512,
+    "h": 128,
+    "cols": 4,
+    "rows": 1,
+    "cell": 128
+  },
+  "enemy_siege_artillery": {
+    "w": 512,
+    "h": 128,
+    "cols": 4,
+    "rows": 1,
+    "cell": 128
+  },
+  "boss_goliath": {
+    "w": 512,
+    "h": 256,
+    "cols": 2,
+    "rows": 1,
+    "cell": 256
+  },
+  "stat_icons_sheet": {
+    "w": 384,
+    "h": 384,
+    "cols": 4,
+    "rows": 4,
+    "cell": 96
+  },
+  "vfx_sheet": {
+    "w": 512,
+    "h": 256,
+    "cols": 4,
+    "rows": 2,
+    "cell": 128
+  },
+  "boss_valkyrie": {
+    "w": 512,
+    "h": 256,
+    "cols": 2,
+    "rows": 1,
+    "cell": 256
+  },
+  "boss_aegis": {
+    "w": 512,
+    "h": 256,
+    "cols": 2,
+    "rows": 1,
+    "cell": 256
+  }
+}

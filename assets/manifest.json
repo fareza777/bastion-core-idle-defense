@@ -1,0 +1,46 @@
+{
+  "project": "Bastion Core: Idle Defense",
+  "version": "1.0.0",
+  "gui_blender_baked": {
+    "panel_frame_light": "public/assets/gui/panel_frame_light.png",
+    "panel_frame_dark": "public/assets/gui/panel_frame_dark.png",
+    "card_frame_light": "public/assets/gui/card_frame_light.png",
+    "card_frame_dark": "public/assets/gui/card_frame_dark.png",
+    "btn_primary_normal": "public/assets/gui/btn_primary_normal.png",
+    "btn_primary_pressed": "public/assets/gui/btn_primary_pressed.png",
+    "btn_primary_disabled": "public/assets/gui/btn_primary_disabled.png",
+    "btn_accent_normal": "public/assets/gui/btn_accent_normal.png",
+    "btn_accent_pressed": "public/assets/gui/btn_accent_pressed.png",
+    "tab_active": "public/assets/gui/tab_active.png",
+    "tab_inactive": "public/assets/gui/tab_inactive.png",
+    "bar_bezel": "public/assets/gui/bar_bezel.png",
+    "bar_fill_hp": "public/assets/gui/bar_fill_hp.png",
+    "bar_fill_shield": "public/assets/gui/bar_fill_shield.png",
+    "bar_fill_wave": "public/assets/gui/bar_fill_wave.png",
+    "badge_hex": "public/assets/gui/badge_hex.png"
+  },
+  "sprites_nano_banana": {
+    "arena_bg_daylight": "public/assets/sprites/arena_bg_daylight.png",
+    "arena_bg_dusk": "public/assets/sprites/arena_bg_dusk.png",
+    "fortress_tiers_sheet": "public/assets/sprites/fortress_tiers_sheet.png",
+    "turrets_sheet": "public/assets/sprites/turrets_sheet.png",
+    "enemy_scout_drone": "public/assets/sprites/enemy_scout_drone.png",
+    "enemy_armored_crawler": "public/assets/sprites/enemy_armored_crawler.png",
+    "enemy_fast_striker": "public/assets/sprites/enemy_fast_striker.png",
+    "enemy_shielded_tank": "public/assets/sprites/enemy_shielded_tank.png",
+    "enemy_siege_artillery": "public/assets/sprites/enemy_siege_artillery.png",
+    "boss_goliath": "public/assets/sprites/boss_goliath.png",
+    "boss_valkyrie": "public/assets/sprites/boss_valkyrie.png",
+    "boss_aegis": "public/assets/sprites/boss_aegis.png",
+    "vfx_sheet": "public/assets/sprites/vfx_sheet.png",
+    "stat_icons_sheet": "public/assets/sprites/stat_icons_sheet.png",
+    "app_icon": "public/assets/brand/app_icon.png",
+    "game_splash_logo": "public/assets/brand/game_splash_logo.png"
+  },
+  "brand_f7": {
+    "splash_video_mp4": "public/assets/brand/f7_splash_portrait.mp4",
+    "splash_video_webm": "public/assets/brand/f7_splash_portrait.webm",
+    "f7_mark_svg": "public/assets/brand/f7_mark.svg",
+    "f7_final_frame": "public/assets/brand/f7_final_frame.png"
+  }
+}
