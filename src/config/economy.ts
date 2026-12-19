@@ -679,13 +679,14 @@ export function getMaxUnlockedSpeed(save: SaveData): number {
 }
 
 export function getWaveEnemyHp(wave: number, tier: number): number {
-  const tierScale = Math.pow(3.6, tier - 1);
-  return 20 * tierScale * (1 + 0.22 * (wave - 1)) * Math.pow(1.132, wave - 1);
+  const tierScale = Math.pow(3.8, tier - 1);
+  // Healthy, always-challenging curve: snappy early waves, genuine pressure by W8-10, sustained scaling to W100+
+  return 21 * tierScale * (1 + 0.24 * (wave - 1)) * Math.pow(1.148, wave - 1);
 }
 
 export function getWaveEnemyAtk(wave: number, tier: number): number {
-  const tierScale = Math.pow(2.4, tier - 1);
-  return 5.5 * tierScale * (1 + 0.18 * (wave - 1)) * Math.pow(1.095, wave - 1);
+  const tierScale = Math.pow(2.5, tier - 1);
+  return 6.2 * tierScale * (1 + 0.20 * (wave - 1)) * Math.pow(1.108, wave - 1);
 }
 
 export function getWaveEnemyCount(wave: number): number {

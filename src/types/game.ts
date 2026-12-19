@@ -141,6 +141,7 @@ export interface SaveData {
   claimedAchievements: string[];
   dailyLastClaimDate: string; // YYYY-MM-DD
   dailyStreak: number; // 0..7
+  introSeen: boolean;
   onboardingDone: boolean;
   removeAdsOwned: boolean;
   selectedSpeed: number;

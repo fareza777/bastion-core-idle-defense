@@ -16,12 +16,14 @@ import { audioEngine } from '../services/audio';
 import { nativeService } from '../services/native';
 import { EnemyType, RunSummaryData, SaveData, SuperWeaponId } from '../types/game';
 import { SpriteAtlas } from './assets';
+import { Ease, SpringValue, clamp01 } from './tween';
 
 interface EnemyEntity {
   active: boolean;
   id: number;
   type: EnemyType;
   isBoss: boolean;
+  isElite: boolean;
   x: number;
   y: number;
   vx: number;
@@ -35,6 +37,7 @@ interface EnemyEntity {
   speed: number;
   atk: number;
   animTime: number;
+  spawnAge: number;
   hitFlash: number;
   stunTimer: number;
   attackCd: number;
@@ -71,7 +74,7 @@ interface ParticleEntity {
   life: number;
   maxLife: number;
   color: string;
-  kind: 'spark' | 'smoke' | 'debris' | 'explosion' | 'ring';
+  kind: 'spark' | 'smoke' | 'debris' | 'explosion' | 'ring' | 'casing' | 'scorch' | 'trail';
   angle: number;
   spin: number;
 }
@@ -108,6 +111,7 @@ interface SupplyPod {
   vx: number;
   vy: number;
   bobPhase: number;
+  spawnAge: number;
   rewardKind: 'overdrive' | 'cash';
 }
 
@@ -121,9 +125,16 @@ interface LaserBeamFx {
   damagePerTick: number;
 }
 
+interface ShieldRipple {
+  active: boolean;
+  angle: number;
+  life: number;
+  maxLife: number;
+}
+
 export interface BattleSnapshot {
   wave: number;
-  waveProgress: number; // 0..1
+  waveProgress: number;
   bossInWaves: number;
   bossActive: boolean;
   bossName: string;
@@ -145,6 +156,7 @@ export interface BattleSnapshot {
 
 export interface BattleCallbacks {
   onHudTick: (snap: BattleSnapshot) => void;
+  onPickupArrived?: (kind: 'cash' | 'coin' | 'blueprint') => void;
   onWaveCleared: (wave: number, freeUpgradeName: string | null) => void;
   onOfferSecondWind: () => void;
   onRunEnded: (summary: RunSummaryData) => void;
@@ -168,7 +180,7 @@ export class BattleEngine {
 
   // Run state
   public wave = 1;
-  public cash = 16; // Immediate first upgrade reachable within 5 seconds!
+  public cash = 16;
   public runCoins = 0;
   public runBlueprints = 0;
   public runKills = 0;
@@ -179,7 +191,7 @@ export class BattleEngine {
   public gameOver = false;
   public reviveUsed = false;
 
-  // Fortress state
+  // Fortress state & juicy Spring Tweens
   private hp = 120;
   private maxHp = 120;
   private shield = 28;
@@ -187,13 +199,17 @@ export class BattleEngine {
   private shieldHitCooldown = 0;
   private shieldPulse = 0;
   private turretAngle = -Math.PI / 2;
-  private turretRecoil = 0;
+  private recoilSpring = new SpringValue(0, 420, 22);
+  private coreScaleSpring = new SpringValue(1, 320, 16);
+  private lastVisualTier = 0;
   private fireTimer = 0;
   private shockwaveTimer = 3.5;
   private muzzleFlash = 0;
   private droneOrbitAngle = 0;
   private droneFireTimers = [0.2, 0.55, 0.9];
   private autoUpgradeTimer = 6;
+  private hitStopTimer = 0;
+  private radarAngle = 0;
 
   // Wave spawner state
   private waveTotalToSpawn = 8;
@@ -208,7 +224,7 @@ export class BattleEngine {
   // Overdrive & Super Weapons
   private overdriveTimer = 0;
   private supplyPodTimer = 18;
-  private supplyPod: SupplyPod = { active: false, x: 0, y: 0, vx: 0, vy: 0, bobPhase: 0, rewardKind: 'overdrive' };
+  private supplyPod: SupplyPod = { active: false, x: 0, y: 0, vx: 0, vy: 0, bobPhase: 0, spawnAge: 0, rewardKind: 'overdrive' };
   private weaponCds: Record<SuperWeaponId, number> = {
     orbital_laser: 0,
     missile_barrage: 0,
@@ -223,12 +239,13 @@ export class BattleEngine {
   private nextEntityId = 1;
   private hudSyncTimer = 0;
 
-  // Pre-allocated Object Pools (locked 60 FPS with minimal GC!)
+  // Pre-allocated Object Pools (locked 60 FPS with minimal GC)
   private enemies: EnemyEntity[] = [];
   private projectiles: ProjectileEntity[] = [];
   private particles: ParticleEntity[] = [];
   private floatTexts: FloatingText[] = [];
   private pickups: ArcPickup[] = [];
+  private shieldRipples: ShieldRipple[] = [];
   private dustMotes: Array<{ x: number; y: number; r: number; s: number; a: number }> = [];
 
   private rafId = 0;
@@ -252,10 +269,10 @@ export class BattleEngine {
   private initPools(): void {
     for (let i = 0; i < 85; i++) {
       this.enemies.push({
-        active: false, id: 0, type: 'scout_drone', isBoss: false,
+        active: false, id: 0, type: 'scout_drone', isBoss: false, isElite: false,
         x: 0, y: 0, vx: 0, vy: 0, angle: 0, radius: 14,
         hp: 10, maxHp: 10, shield: 0, maxShield: 0, speed: 40, atk: 4,
-        animTime: 0, hitFlash: 0, stunTimer: 0, attackCd: 0, specialCd: 0, cashValue: 4,
+        animTime: 0, spawnAge: 0, hitFlash: 0, stunTimer: 0, attackCd: 0, specialCd: 0, cashValue: 4,
       });
     }
     for (let i = 0; i < 160; i++) {
@@ -265,23 +282,26 @@ export class BattleEngine {
         kind: 'bullet', targetId: -1, life: 0, splashRadius: 0,
       });
     }
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 280; i++) {
       this.particles.push({
         active: false, x: 0, y: 0, vx: 0, vy: 0, size: 4,
         life: 0, maxLife: 0.4, color: '#fff', kind: 'spark', angle: 0, spin: 0,
       });
     }
-    for (let i = 0; i < 48; i++) {
+    for (let i = 0; i < 54; i++) {
       this.floatTexts.push({
-        active: false, x: 0, y: 0, vy: -32, text: '', color: '#fff', scale: 1, life: 0, maxLife: 0.7,
+        active: false, x: 0, y: 0, vy: -36, text: '', color: '#fff', scale: 1, life: 0, maxLife: 0.72,
       });
     }
-    for (let i = 0; i < 42; i++) {
+    for (let i = 0; i < 48; i++) {
       this.pickups.push({
-        active: false, sx: 0, sy: 0, cx: 0, cy: 0, tx: 0, ty: 0, t: 0, duration: 0.65, kind: 'cash',
+        active: false, sx: 0, sy: 0, cx: 0, cy: 0, tx: 0, ty: 0, t: 0, duration: 0.6, kind: 'cash',
       });
     }
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 10; i++) {
+      this.shieldRipples.push({ active: false, angle: 0, life: 0, maxLife: 0.35 });
+    }
+    for (let i = 0; i < 20; i++) {
       this.dustMotes.push({
         x: Math.random(),
         y: Math.random(),
@@ -305,7 +325,7 @@ export class BattleEngine {
     this.canvas.width = Math.round(rect.width * this.dpr);
     this.canvas.height = Math.round(rect.height * this.dpr);
     this.cx = this.width * 0.5;
-    this.cy = this.height * 0.53;
+    this.cy = this.height * 0.54;
     this.arenaScale = Math.min(this.width, this.height) / 360;
   }
 
@@ -316,23 +336,21 @@ export class BattleEngine {
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
 
-      // Check Supply Air-Drop Pod tap!
       if (this.supplyPod.active) {
         const dx = px - this.supplyPod.x;
         const dy = py - this.supplyPod.y;
-        if (dx * dx + dy * dy <= (34 * this.arenaScale) ** 2) {
+        if (dx * dx + dy * dy <= (38 * this.arenaScale) ** 2) {
           this.collectSupplyPod();
           return;
         }
       }
 
-      // Bonus interactive feedback: tapping an enemy marks priority target & deals micro-pulse!
       for (const en of this.enemies) {
         if (!en.active) continue;
         const dx = px - en.x;
         const dy = py - en.y;
-        if (dx * dx + dy * dy <= (en.radius + 16) ** 2) {
-          this.spawnRing(en.x, en.y, '#0EA5E9', en.radius + 10);
+        if (dx * dx + dy * dy <= (en.radius + 18) ** 2) {
+          this.spawnRing(en.x, en.y, '#0EA5E9', en.radius + 14);
           break;
         }
       }
@@ -346,8 +364,12 @@ export class BattleEngine {
       const rawDt = Math.min(0.05, Math.max(0.001, (ts - this.lastTs) / 1000));
       this.lastTs = ts;
       if (!this.paused && !this.gameOver) {
-        const speed = this.save.selectedSpeed || 1;
-        this.step(rawDt * speed, rawDt);
+        if (this.hitStopTimer > 0) {
+          this.hitStopTimer -= rawDt;
+        } else {
+          const speed = this.save.selectedSpeed || 1;
+          this.step(rawDt * speed, rawDt);
+        }
       }
       this.render();
       this.rafId = requestAnimationFrame(loop);
@@ -379,17 +401,22 @@ export class BattleEngine {
     this.reviveUsed = false;
     this.overdriveTimer = 0;
     this.supplyPod.active = false;
-    this.supplyPodTimer = 16;
+    this.supplyPodTimer = 15;
     this.laserFx.active = false;
     this.activeBossId = -1;
     this.activeBossName = '';
     this.bossWarningTimer = 0;
+    this.hitStopTimer = 0;
+    this.recoilSpring.snap(0);
+    this.coreScaleSpring.snap(1);
+    this.lastVisualTier = this.getFortressVisualTier();
 
     for (const e of this.enemies) e.active = false;
     for (const p of this.projectiles) p.active = false;
     for (const pt of this.particles) pt.active = false;
     for (const ft of this.floatTexts) ft.active = false;
     for (const pk of this.pickups) pk.active = false;
+    for (const sr of this.shieldRipples) sr.active = false;
 
     for (const sw of SUPER_WEAPONS) {
       this.weaponCds[sw.id] = 0;
@@ -448,7 +475,7 @@ export class BattleEngine {
 
   public getRangePx(): number {
     const pct = this.getStatValue('range') / 100;
-    const baseR = Math.min(this.width, this.height) * 0.37;
+    const baseR = Math.min(this.width, this.height) * 0.38;
     return Math.min(Math.max(this.width, this.height) * 0.56, baseR * pct);
   }
 
@@ -456,9 +483,9 @@ export class BattleEngine {
     const wsHp = this.save.workshopLevels['ws_hp'] || 0;
     const wsDmg = this.save.workshopLevels['ws_damage'] || 0;
     const score = wsHp + wsDmg + Math.floor(this.wave / 6);
-    if (score >= 16) return 2; // Tier 3 Citadel
-    if (score >= 6) return 1; // Tier 2 Reinforced
-    return 0; // Tier 1 Outpost Bunker
+    if (score >= 16) return 2;
+    if (score >= 6) return 1;
+    return 0;
   }
 
   public getActiveDroneCount(): number {
@@ -479,13 +506,24 @@ export class BattleEngine {
       if (this.maxHp > prevMaxHp) this.hp = Math.min(this.maxHp, this.hp + (this.maxHp - prevMaxHp));
       if (this.maxShield > prevMaxSh) this.shield = Math.min(this.maxShield, this.shield + (this.maxShield - prevMaxSh));
     }
+
+    // Celebrate Fortress Chassis Tier Evolution with juicy flash + spring pop!
+    const curTier = this.getFortressVisualTier();
+    if (!refill && curTier > this.lastVisualTier) {
+      this.lastVisualTier = curTier;
+      this.coreScaleSpring.impulse(3.2);
+      this.spawnRing(this.cx, this.cy, '#F59E0B', 90 * this.arenaScale);
+      audioEngine.playUpgradeClank();
+      this.cb.onToast(`BASTION EVOLVED TO TIER ${curTier + 1} CITADEL!`, 'gold');
+    }
   }
 
   public onUpgradePurchased(id: string): void {
     if (id === 'max_hp' || id === 'shield_regen') {
       this.recalcFortressVitals(false);
     }
-    this.spawnRing(this.cx, this.cy, '#0EA5E9', 48 * this.arenaScale);
+    this.coreScaleSpring.impulse(2.1);
+    this.spawnRing(this.cx, this.cy, '#38BDF8', 54 * this.arenaScale);
     this.emitHud();
   }
 
@@ -495,8 +533,9 @@ export class BattleEngine {
     this.gameOver = false;
     this.hp = this.maxHp * 0.65;
     this.shield = this.maxShield;
-    // Clear/push back nearby threats with massive shockwave
-    this.triggerShockwaveBurst(240 * this.arenaScale, this.getStatValue('damage') * 6, true);
+    this.coreScaleSpring.impulse(3.5);
+    this.triggerShockwaveBurst(245 * this.arenaScale, this.getStatValue('damage') * 6, true);
+    audioEngine.playShieldOnline();
     audioEngine.playEmpShockwave();
     this.cb.onToast('SECOND WIND ACTIVATED! Core Restored!', 'gold');
     this.emitHud();
@@ -518,14 +557,12 @@ export class BattleEngine {
     }
     this.save.stats.totalRuns += 1;
 
-    // Update bestCoinsPerHour for offline progression scaling
     const hours = Math.max(0.03, this.runElapsedSec / 3600);
     const cph = this.runCoins / hours;
     if (cph > this.save.bestCoinsPerHour) {
       this.save.bestCoinsPerHour = Math.round(cph);
     }
 
-    // Check tier unlocks
     for (const b of BIOMES) {
       if (this.save.stats.highestWave >= b.unlockWave && b.tier > this.save.highestTierUnlocked) {
         this.save.highestTierUnlocked = b.tier;
@@ -563,13 +600,13 @@ export class BattleEngine {
         active: true,
         angle: startAngle,
         sweepRate: 1.45,
-        life: 1.55,
-        maxLife: 1.55,
+        life: 1.6,
+        maxLife: 1.6,
         tickCd: 0,
-        damagePerTick: dmg * 2.2 * powerScale,
+        damagePerTick: dmg * 2.3 * powerScale,
       };
       audioEngine.playLaser();
-      this.addShake(5);
+      this.addShake(5.5);
       nativeService.haptic(false, this.save.settings.haptics);
       this.cb.onToast('ORBITAL RAILGUN FIRING!', 'info');
     } else if (id === 'missile_barrage') {
@@ -586,25 +623,25 @@ export class BattleEngine {
         p.y = this.cy;
         p.px = this.cx;
         p.py = this.cy;
-        p.vx = Math.cos(spread) * 165;
-        p.vy = Math.sin(spread) * 165;
-        p.damage = dmg * 4.2 * powerScale;
+        p.vx = Math.cos(spread) * 170;
+        p.vy = Math.sin(spread) * 170;
+        p.damage = dmg * 4.4 * powerScale;
         p.isCrit = false;
-        p.knockback = 28;
+        p.knockback = 30;
         p.bouncesLeft = 0;
         p.hitIds = [];
         p.targetId = tgt ? tgt.id : -1;
         p.life = 3.2;
-        p.splashRadius = 46 * this.arenaScale;
+        p.splashRadius = 48 * this.arenaScale;
       }
       audioEngine.playMissile();
-      this.addShake(4);
+      this.addShake(4.5);
       nativeService.haptic(false, this.save.settings.haptics);
       this.cb.onToast(`MISSILE BARRAGE (${count}x)!`, 'gold');
     } else if (id === 'emp_shockwave') {
-      this.triggerShockwaveBurst(Math.max(this.width, this.height) * 0.75, dmg * 5.2 * powerScale, true);
+      this.triggerShockwaveBurst(Math.max(this.width, this.height) * 0.78, dmg * 5.4 * powerScale, true);
       audioEngine.playEmpShockwave();
-      this.addShake(7);
+      this.addShake(7.5);
       nativeService.haptic(false, this.save.settings.haptics);
       this.cb.onToast('EMP SHOCKWAVE DETONATED!', 'info');
     }
@@ -618,46 +655,59 @@ export class BattleEngine {
     this.waveKilled = 0;
     this.waveSpawned = 0;
     const isBossWave = w % 10 === 0;
-    this.waveTotalToSpawn = isBossWave ? Math.max(5, Math.floor(getWaveEnemyCount(w) * 0.45)) + 1 : getWaveEnemyCount(w);
+    const isEliteWave = !isBossWave && w % 5 === 0;
+    this.waveTotalToSpawn = isBossWave ? Math.max(5, Math.floor(getWaveEnemyCount(w) * 0.48)) + 1 : getWaveEnemyCount(w);
     this.spawnTimer = 0.35;
     this.waveBannerTimer = 2.0;
 
     if (isBossWave) {
       this.bossWarningTimer = 2.6;
       audioEngine.playBossWarning();
-      this.addShake(6);
-      const bossCycle = ((Math.floor(w / 10) - 1) % 3);
+      this.addShake(6.5);
+      const bossCycle = (Math.floor(w / 10) - 1) % 3;
       const names = ['GOLIATH DREADNOUGHT', 'VALKYRIE CARRIER', 'AEGIS BEHEMOTH'];
       this.activeBossName = names[bossCycle];
-      this.cb.onToast(`WARNING: ${this.activeBossName} APPROACHING!`, 'warn');
+      this.cb.onToast(`⚠ MEGA BOSS INBOUND: ${this.activeBossName}!`, 'warn');
+    } else if (isEliteWave) {
+      this.cb.onToast(`⚡ ELITE SQUADRON DETECTED — WAVE ${w}!`, 'gold');
+      audioEngine.playIntroRadarPing();
     }
   }
 
   private step(dt: number, realDt: number): void {
     this.runElapsedSec += dt;
     this.cloudOffset += dt * 11;
+    this.radarAngle = (this.radarAngle + dt * 0.85) % (Math.PI * 2);
+
+    // Update Damped Springs (locked smooth motion)
+    this.recoilSpring.update(realDt);
+    this.coreScaleSpring.update(realDt);
+
     if (this.shakeMag > 0) this.shakeMag = Math.max(0, this.shakeMag - realDt * 24);
     if (this.waveBannerTimer > 0) this.waveBannerTimer = Math.max(0, this.waveBannerTimer - realDt);
     if (this.bossWarningTimer > 0) this.bossWarningTimer = Math.max(0, this.bossWarningTimer - realDt);
     if (this.overdriveTimer > 0) this.overdriveTimer = Math.max(0, this.overdriveTimer - dt);
     if (this.muzzleFlash > 0) this.muzzleFlash = Math.max(0, this.muzzleFlash - dt * 14);
-    if (this.turretRecoil > 0) this.turretRecoil = Math.max(0, this.turretRecoil - dt * 26);
     if (this.shieldPulse > 0) this.shieldPulse = Math.max(0, this.shieldPulse - dt * 4);
     if (this.shieldHitCooldown > 0) this.shieldHitCooldown = Math.max(0, this.shieldHitCooldown - dt);
 
-    // Shield regen
+    for (const sr of this.shieldRipples) {
+      if (!sr.active) continue;
+      sr.life -= realDt;
+      if (sr.life <= 0) sr.active = false;
+    }
+
+    // Shield recharge
     if (this.shieldHitCooldown <= 0 && this.shield < this.maxShield) {
       this.shield = Math.min(this.maxShield, this.shield + this.maxShield * 0.14 * dt);
     }
 
-    // Super weapon cooldowns
     for (const sw of SUPER_WEAPONS) {
       if (this.weaponCds[sw.id] > 0) {
         this.weaponCds[sw.id] = Math.max(0, this.weaponCds[sw.id] - dt);
       }
     }
 
-    // Auto-Upgrade Lab Bot
     const autoLv = this.save.labLevels['auto_upgrade'] || 0;
     if (autoLv > 0) {
       this.autoUpgradeTimer -= dt;
@@ -667,31 +717,32 @@ export class BattleEngine {
       }
     }
 
-    // Supply Air-Drop Pod spawner
     if (!this.supplyPod.active) {
       this.supplyPodTimer -= dt;
       if (this.supplyPodTimer <= 0) {
         this.spawnSupplyPod();
-        this.supplyPodTimer = 26 + Math.random() * 14;
+        this.supplyPodTimer = 25 + Math.random() * 14;
       }
     } else {
       this.supplyPod.x += this.supplyPod.vx * dt;
       this.supplyPod.y += this.supplyPod.vy * dt;
-      this.supplyPod.bobPhase += dt * 3.5;
+      this.supplyPod.bobPhase += dt * 3.8;
+      this.supplyPod.spawnAge += realDt;
       if (this.supplyPod.x < -45 || this.supplyPod.x > this.width + 45 || this.supplyPod.y > this.height + 45) {
         this.supplyPod.active = false;
       }
     }
 
-    // Wave enemy spawning
+    // Wave spawning (Boss on W10/20/30..., Elite Commander on W5/15/25...)
     if (this.waveSpawned < this.waveTotalToSpawn) {
       this.spawnTimer -= dt;
       if (this.spawnTimer <= 0) {
         const isBossNow = this.wave % 10 === 0 && this.waveSpawned === 0;
-        this.spawnEnemy(isBossNow);
+        const isEliteNow = !isBossNow && this.wave % 5 === 0 && this.waveSpawned === Math.floor(this.waveTotalToSpawn * 0.35);
+        this.spawnEnemy(isBossNow, isEliteNow);
         this.waveSpawned++;
-        const pace = Math.max(0.28, 1.15 - this.wave * 0.014);
-        this.spawnTimer = isBossNow ? 1.3 : pace * (0.75 + Math.random() * 0.5);
+        const pace = Math.max(0.26, 1.12 - this.wave * 0.015);
+        this.spawnTimer = isBossNow ? 1.25 : pace * (0.72 + Math.random() * 0.5);
       }
     }
 
@@ -705,7 +756,7 @@ export class BattleEngine {
       let diff = desiredAngle - this.turretAngle;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      this.turretAngle += diff * Math.min(1, dt * 16);
+      this.turretAngle += diff * Math.min(1, dt * 18);
 
       if (this.fireTimer <= 0) {
         this.fireTimer = 1 / Math.max(0.5, fireRate);
@@ -713,27 +764,25 @@ export class BattleEngine {
       }
     }
 
-    // Passive Shockwave Pulse Emitter
     const pulseLv = this.upgradeLevels['shockwave'] || 0;
     if (pulseLv > 0) {
       this.shockwaveTimer -= dt;
       if (this.shockwaveTimer <= 0) {
-        const near = this.findNearestEnemy(125 * this.arenaScale);
+        const near = this.findNearestEnemy(128 * this.arenaScale);
         if (near) {
-          this.shockwaveTimer = Math.max(3.0, 7.2 - pulseLv * 0.16);
-          const dmg = this.getStatValue('damage') * (1.2 + pulseLv * 0.28);
-          this.triggerShockwaveBurst(135 * this.arenaScale, dmg, false);
+          this.shockwaveTimer = Math.max(3.0, 7.0 - pulseLv * 0.16);
+          const dmg = this.getStatValue('damage') * (1.25 + pulseLv * 0.28);
+          this.triggerShockwaveBurst(140 * this.arenaScale, dmg, false);
           audioEngine.playEmpShockwave();
         } else {
-          this.shockwaveTimer = 0.5;
+          this.shockwaveTimer = 0.45;
         }
       }
     }
 
-    // Orbiting Defense Drones
     const droneCount = this.getActiveDroneCount();
     if (droneCount > 0) {
-      this.droneOrbitAngle += dt * 1.35;
+      this.droneOrbitAngle += dt * 1.45;
       const droneLv = Math.max(1, this.save.superWeaponLevels.defense_drones || 1);
       const orbitR = 54 * this.arenaScale;
       for (let i = 0; i < droneCount; i++) {
@@ -744,22 +793,21 @@ export class BattleEngine {
           const dy = this.cy + Math.sin(ang) * orbitR;
           const tgt = this.findNearestEnemy(range * 1.05);
           if (tgt) {
-            this.droneFireTimers[i] = Math.max(0.32, 0.85 - droneLv * 0.08);
+            this.droneFireTimers[i] = Math.max(0.30, 0.84 - droneLv * 0.08);
             this.spawnProjectile(dx, dy, tgt, this.getStatValue('damage') * (0.48 + droneLv * 0.14), false, 6, 0, 'drone');
           } else {
-            this.droneFireTimers[i] = 0.25;
+            this.droneFireTimers[i] = 0.22;
           }
         }
       }
     }
 
-    // Active Orbital Laser beam sweep
     if (this.laserFx.active) {
       this.laserFx.life -= dt;
       this.laserFx.angle += this.laserFx.sweepRate * dt;
       this.laserFx.tickCd -= dt;
       if (this.laserFx.tickCd <= 0) {
-        this.laserFx.tickCd = 0.08;
+        this.laserFx.tickCd = 0.075;
         const lx = Math.cos(this.laserFx.angle);
         const ly = Math.sin(this.laserFx.angle);
         for (const en of this.enemies) {
@@ -769,8 +817,8 @@ export class BattleEngine {
           const proj = ex * lx + ey * ly;
           if (proj > 0) {
             const perp = Math.abs(ex * ly - ey * lx);
-            if (perp <= en.radius + 16 * this.arenaScale) {
-              this.damageEnemy(en, this.laserFx.damagePerTick, true, 12);
+            if (perp <= en.radius + 18 * this.arenaScale) {
+              this.damageEnemy(en, this.laserFx.damagePerTick, true, 14);
             }
           }
         }
@@ -788,7 +836,8 @@ export class BattleEngine {
       activeEnemyCount++;
       if (en.isBoss) foundBoss = true;
 
-      en.animTime += dt * (en.isBoss ? 3.5 : 8.5);
+      en.spawnAge += realDt;
+      en.animTime += dt * (en.isBoss ? 3.8 : 9.2);
       if (en.hitFlash > 0) en.hitFlash = Math.max(0, en.hitFlash - dt * 8);
       if (en.stunTimer > 0) {
         en.stunTimer = Math.max(0, en.stunTimer - dt);
@@ -802,27 +851,43 @@ export class BattleEngine {
       const ny = dy / dist;
       en.angle = Math.atan2(ny, nx);
 
-      // Boss special abilities
+      // Sleek thruster trails behind fast flyers!
+      if ((en.type === 'fast_striker' || en.type === 'scout_drone') && Math.random() < 0.35) {
+        this.spawnParticle(
+          en.x - Math.cos(en.angle) * en.radius * 0.85,
+          en.y - Math.sin(en.angle) * en.radius * 0.85,
+          0,
+          0,
+          en.type === 'fast_striker' ? 3.5 : 2.3,
+          0.18,
+          en.isElite ? 'rgba(251, 191, 36, 0.72)' : 'rgba(249, 115, 22, 0.58)',
+          'trail'
+        );
+      }
+
+      // Boss special tactical abilities
       if (en.isBoss) {
         en.specialCd -= dt;
         if (en.specialCd <= 0) {
           if (en.type === 'boss_valkyrie') {
-            en.specialCd = 5.5;
-            this.spawnMiniDroneFromBoss(en.x, en.y);
+            en.specialCd = 5.0;
+            this.spawnMiniDroneFromBoss(en.x - 16, en.y);
+            this.spawnMiniDroneFromBoss(en.x + 16, en.y);
           } else if (en.type === 'boss_aegis') {
-            en.specialCd = 6.5;
-            en.shield = Math.min(en.maxShield, en.shield + en.maxShield * 0.35);
-            this.spawnRing(en.x, en.y, '#06B6D4', en.radius + 16);
+            en.specialCd = 6.0;
+            en.shield = Math.min(en.maxShield, en.shield + en.maxShield * 0.38);
+            this.spawnRing(en.x, en.y, '#06B6D4', en.radius + 20);
+            audioEngine.playShieldOnline();
           } else if (en.type === 'boss_goliath') {
-            en.specialCd = 3.8;
-            this.fireEnemyShell(en);
+            en.specialCd = 3.5;
+            this.fireEnemyShell(en, -0.18);
+            this.fireEnemyShell(en, 0);
+            this.fireEnemyShell(en, 0.18);
           }
         }
       }
 
-      // Siege artillery stops at 70% range to shell fortress
       const stopDist = en.type === 'siege_artillery' ? range * 0.72 : coreRadius + en.radius;
-
       if (dist > stopDist) {
         en.x += (nx * en.speed + en.vx) * dt;
         en.y += (ny * en.speed + en.vy) * dt;
@@ -832,16 +897,15 @@ export class BattleEngine {
         en.attackCd -= dt;
         if (en.attackCd <= 0) {
           if (en.type === 'siege_artillery') {
-            en.attackCd = 2.4;
-            this.fireEnemyShell(en);
+            en.attackCd = 2.35;
+            this.fireEnemyShell(en, 0);
           } else {
-            en.attackCd = en.isBoss ? 1.15 : 0.95;
-            this.damageFortress(en.atk, en.isBoss, en);
+            en.attackCd = en.isBoss ? 1.1 : 0.92;
+            this.damageFortress(en.atk, en.isBoss, en, Math.atan2(en.y - this.cy, en.x - this.cx));
           }
         }
       }
 
-      // Knockback velocity damping
       en.vx *= Math.pow(0.04, dt);
       en.vy *= Math.pow(0.04, dt);
     }
@@ -868,13 +932,13 @@ export class BattleEngine {
           let diff = desired - cur;
           while (diff > Math.PI) diff -= Math.PI * 2;
           while (diff < -Math.PI) diff += Math.PI * 2;
-          const nextAng = cur + diff * Math.min(1, dt * 8.5);
-          const spd = 250 * this.arenaScale;
+          const nextAng = cur + diff * Math.min(1, dt * 9.0);
+          const spd = 260 * this.arenaScale;
           p.vx = Math.cos(nextAng) * spd;
           p.vy = Math.sin(nextAng) * spd;
         }
-        if (Math.random() < 0.45) {
-          this.spawnParticle(p.x, p.y, 0, 0, 3.5, 0.25, 'rgba(203,213,225,0.65)', 'smoke');
+        if (Math.random() < 0.55) {
+          this.spawnParticle(p.x, p.y, 0, 0, 4.2, 0.28, 'rgba(226, 232, 240, 0.65)', 'smoke');
         }
       }
 
@@ -883,15 +947,14 @@ export class BattleEngine {
 
       if (p.kind === 'enemy_shell') {
         const dCore = Math.hypot(p.x - this.cx, p.y - this.cy);
-        if (dCore <= coreRadius + 6) {
+        if (dCore <= coreRadius + 8) {
           p.active = false;
           this.spawnExplosion(p.x, p.y, false);
-          this.damageFortress(p.damage, false, null);
+          this.damageFortress(p.damage, false, null, Math.atan2(p.y - this.cy, p.x - this.cx));
         }
         continue;
       }
 
-      // Friendly projectile hit test
       let hit = false;
       for (const en of this.enemies) {
         if (!en.active || p.hitIds.includes(en.id)) continue;
@@ -901,6 +964,7 @@ export class BattleEngine {
           p.hitIds.push(en.id);
           if (p.kind === 'missile') {
             this.spawnExplosion(p.x, p.y, false);
+            this.spawnScorch(p.x, p.y, 26 * this.arenaScale);
             audioEngine.playExplosion(false);
             for (const other of this.enemies) {
               if (!other.active) continue;
@@ -912,14 +976,14 @@ export class BattleEngine {
           } else {
             this.damageEnemy(en, p.damage, p.isCrit, p.knockback);
             if (p.bouncesLeft > 0) {
-              const next = this.findNearestEnemy(135 * this.arenaScale, en.x, en.y, p.hitIds);
+              const next = this.findNearestEnemy(140 * this.arenaScale, en.x, en.y, p.hitIds);
               if (next) {
                 p.bouncesLeft--;
                 const ang = Math.atan2(next.y - p.y, next.x - p.x);
-                const spd = 430 * this.arenaScale;
+                const spd = 440 * this.arenaScale;
                 p.vx = Math.cos(ang) * spd;
                 p.vy = Math.sin(ang) * spd;
-                p.damage *= 0.8;
+                p.damage *= 0.82;
               } else {
                 p.active = false;
               }
@@ -938,13 +1002,17 @@ export class BattleEngine {
     // Update Particles, Floating Text & Arcing HUD Pickups
     for (const pt of this.particles) {
       if (!pt.active) continue;
-      pt.life -= dt;
+      pt.life -= pt.kind === 'scorch' ? realDt : dt;
       if (pt.life <= 0) {
         pt.active = false;
         continue;
       }
       pt.x += pt.vx * dt;
       pt.y += pt.vy * dt;
+      if (pt.kind === 'casing') {
+        pt.vx *= Math.pow(0.08, dt);
+        pt.vy *= Math.pow(0.08, dt);
+      }
       pt.angle += pt.spin * dt;
     }
 
@@ -963,18 +1031,17 @@ export class BattleEngine {
       pk.t += realDt / pk.duration;
       if (pk.t >= 1) {
         pk.active = false;
+        this.cb.onPickupArrived?.(pk.kind);
       }
     }
 
-    // Wave completion check
     if (this.waveSpawned >= this.waveTotalToSpawn && activeEnemyCount === 0) {
       this.completeWave();
     }
 
-    // Throttle HUD DOM updates to ~10 Hz for locked 60 FPS
     this.hudSyncTimer -= realDt;
     if (this.hudSyncTimer <= 0) {
-      this.hudSyncTimer = 0.1;
+      this.hudSyncTimer = 0.09;
       this.emitHud();
     }
   }
@@ -994,7 +1061,6 @@ export class BattleEngine {
       this.save.stats.highestWave = this.wave;
     }
 
-    // Check tier unlocks immediately
     for (const b of BIOMES) {
       if (this.save.stats.highestWave >= b.unlockWave && b.tier > this.save.highestTierUnlocked) {
         this.save.highestTierUnlocked = b.tier;
@@ -1002,7 +1068,6 @@ export class BattleEngine {
       }
     }
 
-    // Free Upgrade Auto-Fabricator roll
     let freeUpgName: string | null = null;
     if (Math.random() * 100 < this.getStatValue('free_upgrade')) {
       const eligible = IN_RUN_UPGRADES.filter((u) => (this.upgradeLevels[u.id] || 0) < u.maxLevel);
@@ -1014,8 +1079,9 @@ export class BattleEngine {
       }
     }
 
-    this.spawnFloatingText(this.cx, this.cy - 44 * this.arenaScale, `WAVE ${this.wave} CLEAR! +$${formatNumber(waveCash)}`, '#059669', 1.15);
+    this.spawnFloatingText(this.cx, this.cy - 48 * this.arenaScale, `WAVE ${this.wave} CLEAR! +$${formatNumber(waveCash)}`, '#10B981', 1.25);
     this.spawnArcPickup(this.cx, this.cy - 20, 'coin');
+    this.spawnRing(this.cx, this.cy, '#10B981', 105 * this.arenaScale);
     audioEngine.playCoin();
 
     const clearedWave = this.wave;
@@ -1069,19 +1135,32 @@ export class BattleEngine {
       const dmg = isCrit ? baseDmg * critMult : baseDmg;
       const bounces = Math.random() * 100 < bounceChance ? 2 : 0;
 
-      // Twin barrel muzzle offset for primary shot
       const barrelSide = i % 2 === 0 ? -5.5 : 5.5;
       const ang = Math.atan2(target.y - this.cy, target.x - this.cx);
       const perpX = -Math.sin(ang) * barrelSide * this.arenaScale;
       const perpY = Math.cos(ang) * barrelSide * this.arenaScale;
-      const muzzleX = this.cx + Math.cos(ang) * 24 * this.arenaScale + perpX;
-      const muzzleY = this.cy + Math.sin(ang) * 24 * this.arenaScale + perpY;
+      const muzzleX = this.cx + Math.cos(ang) * 25 * this.arenaScale + perpX;
+      const muzzleY = this.cy + Math.sin(ang) * 25 * this.arenaScale + perpY;
 
       this.spawnProjectile(muzzleX, muzzleY, target, dmg, isCrit, kb, bounces, 'bullet');
     }
 
+    // Eject spinning brass shell casing sideways from turret breech!
+    const sideAng = this.turretAngle + Math.PI * 0.5 + (Math.random() - 0.5) * 0.4;
+    const ejectSpd = (55 + Math.random() * 35) * this.arenaScale;
+    this.spawnParticle(
+      this.cx + Math.cos(sideAng) * 10 * this.arenaScale,
+      this.cy + Math.sin(sideAng) * 10 * this.arenaScale,
+      Math.cos(sideAng) * ejectSpd,
+      Math.sin(sideAng) * ejectSpd,
+      3.4 * this.arenaScale,
+      0.42,
+      '#FBBF24',
+      'casing'
+    );
+
     this.muzzleFlash = 1.0;
-    this.turretRecoil = 5.5 * this.arenaScale;
+    this.recoilSpring.impulse(115 * this.arenaScale);
     audioEngine.playAutocannon(anyCrit);
   }
 
@@ -1098,7 +1177,7 @@ export class BattleEngine {
     const p = this.allocProjectile();
     if (!p) return;
     const ang = Math.atan2(target.y - y, target.x - x);
-    const spd = (kind === 'bullet' ? 470 : 390) * this.arenaScale;
+    const spd = (kind === 'bullet' ? 490 : 410) * this.arenaScale;
     p.active = true;
     p.kind = kind;
     p.x = x;
@@ -1117,11 +1196,11 @@ export class BattleEngine {
     p.splashRadius = 0;
   }
 
-  private fireEnemyShell(en: EnemyEntity): void {
+  private fireEnemyShell(en: EnemyEntity, angleOffset = 0): void {
     const p = this.allocProjectile();
     if (!p) return;
-    const ang = Math.atan2(this.cy - en.y, this.cx - en.x);
-    const spd = 145 * this.arenaScale;
+    const ang = Math.atan2(this.cy - en.y, this.cx - en.x) + angleOffset;
+    const spd = 152 * this.arenaScale;
     p.active = true;
     p.kind = 'enemy_shell';
     p.x = en.x;
@@ -1140,7 +1219,7 @@ export class BattleEngine {
     p.splashRadius = 0;
   }
 
-  private spawnEnemy(isBoss: boolean): void {
+  private spawnEnemy(isBoss: boolean, isElite: boolean): void {
     const en = this.enemies.find((e) => !e.active);
     if (!en) return;
 
@@ -1149,13 +1228,12 @@ export class BattleEngine {
     const baseAtk = getWaveEnemyAtk(this.wave, tier);
     const baseCash = getCashPerKill(this.wave, this.getStatValue('cash_kill'), this.overdriveTimer > 0);
 
-    // Spawn around top & upper sides so enemies approach smoothly into the portrait arena
     const side = isBoss ? 0 : Math.random();
     let sx = this.cx;
     let sy = -28;
     if (isBoss) {
       sx = this.cx + (Math.random() - 0.5) * this.width * 0.25;
-      sy = -38;
+      sy = -40;
     } else if (side < 0.48) {
       sx = Math.random() * this.width;
       sy = -22;
@@ -1171,8 +1249,8 @@ export class BattleEngine {
     }
 
     let type: EnemyType = 'scout_drone';
-    let hpMult = 0.85;
-    let spdMult = 1.12;
+    let hpMult = 0.88;
+    let spdMult = 1.14;
     let shieldRatio = 0;
     let cashMult = 1.0;
     let radius = 14 * this.arenaScale;
@@ -1181,49 +1259,56 @@ export class BattleEngine {
       const idx = (Math.floor(this.wave / 10) - 1) % 3;
       if (idx === 0) {
         type = 'boss_goliath';
-        hpMult = 13.5;
+        hpMult = 14.5;
         spdMult = 0.42;
-        shieldRatio = 0.15;
+        shieldRatio = 0.18;
       } else if (idx === 1) {
         type = 'boss_valkyrie';
-        hpMult = 16.5;
+        hpMult = 17.5;
         spdMult = 0.48;
-        shieldRatio = 0.20;
+        shieldRatio = 0.24;
       } else {
         type = 'boss_aegis';
-        hpMult = 19.5;
-        spdMult = 0.38;
-        shieldRatio = 0.45;
+        hpMult = 21.0;
+        spdMult = 0.39;
+        shieldRatio = 0.48;
       }
-      cashMult = 12.0;
-      radius = 34 * this.arenaScale;
+      cashMult = 12.5;
+      radius = 35 * this.arenaScale;
     } else {
       const r = Math.random();
-      if (this.wave >= 12 && r < 0.16) {
+      if (this.wave >= 10 && r < 0.16) {
         type = 'siege_artillery';
-        hpMult = 1.7;
+        hpMult = 1.75;
         spdMult = 0.56;
         cashMult = 2.3;
         radius = 18 * this.arenaScale;
-      } else if (this.wave >= 7 && r < 0.34) {
+      } else if (this.wave >= 6 && r < 0.35) {
         type = 'shielded_tank';
-        hpMult = 2.25;
-        spdMult = 0.64;
-        shieldRatio = 0.42;
-        cashMult = 2.0;
+        hpMult = 2.35;
+        spdMult = 0.65;
+        shieldRatio = 0.44;
+        cashMult = 2.1;
         radius = 18 * this.arenaScale;
-      } else if (this.wave >= 4 && r < 0.58) {
+      } else if (this.wave >= 3 && r < 0.60) {
         type = 'fast_striker';
-        hpMult = 0.68;
-        spdMult = 1.58;
+        hpMult = 0.72;
+        spdMult = 1.62;
         cashMult = 1.25;
-        radius = 13 * this.arenaScale;
-      } else if (this.wave >= 2 && r < 0.78) {
+        radius = 13.5 * this.arenaScale;
+      } else if (this.wave >= 2 && r < 0.80) {
         type = 'armored_crawler';
-        hpMult = 1.75;
+        hpMult = 1.85;
         spdMult = 0.74;
         cashMult = 1.45;
         radius = 17 * this.arenaScale;
+      }
+
+      if (isElite) {
+        hpMult *= 3.4;
+        shieldRatio = Math.max(0.35, shieldRatio + 0.25);
+        cashMult *= 4.0;
+        radius *= 1.28;
       }
     }
 
@@ -1231,6 +1316,7 @@ export class BattleEngine {
     en.id = this.nextEntityId++;
     en.type = type;
     en.isBoss = isBoss;
+    en.isElite = isElite;
     en.x = sx;
     en.y = sy;
     en.vx = 0;
@@ -1241,13 +1327,14 @@ export class BattleEngine {
     en.hp = en.maxHp;
     en.maxShield = en.maxHp * shieldRatio;
     en.shield = en.maxShield;
-    en.speed = 42 * spdMult * this.arenaScale;
-    en.atk = baseAtk * (isBoss ? 2.8 : 1);
+    en.speed = 43 * spdMult * this.arenaScale;
+    en.atk = baseAtk * (isBoss ? 2.9 : isElite ? 1.6 : 1);
     en.animTime = Math.random() * 4;
+    en.spawnAge = 0;
     en.hitFlash = 0;
     en.stunTimer = 0;
     en.attackCd = 0.5;
-    en.specialCd = 3.2;
+    en.specialCd = 3.0;
     en.cashValue = Math.max(1, Math.round(baseCash * cashMult));
 
     if (isBoss) {
@@ -1261,10 +1348,11 @@ export class BattleEngine {
     const baseHp = getWaveEnemyHp(this.wave, this.save.selectedTier);
     en.active = true;
     en.id = this.nextEntityId++;
-    en.type = 'scout_drone';
+    en.type = 'fast_striker';
     en.isBoss = false;
-    en.x = bx + (Math.random() - 0.5) * 40;
-    en.y = by + 20;
+    en.isElite = false;
+    en.x = bx;
+    en.y = by + 18;
     en.vx = 0;
     en.vy = 0;
     en.angle = Math.atan2(this.cy - en.y, this.cx - en.x);
@@ -1273,15 +1361,16 @@ export class BattleEngine {
     en.hp = en.maxHp;
     en.maxShield = 0;
     en.shield = 0;
-    en.speed = 54 * this.arenaScale;
-    en.atk = getWaveEnemyAtk(this.wave, this.save.selectedTier) * 0.7;
+    en.speed = 62 * this.arenaScale;
+    en.atk = getWaveEnemyAtk(this.wave, this.save.selectedTier) * 0.72;
     en.animTime = 0;
+    en.spawnAge = 0;
     en.hitFlash = 0;
     en.stunTimer = 0;
     en.attackCd = 0.5;
     en.specialCd = 99;
     en.cashValue = Math.max(1, Math.round(getCashPerKill(this.wave, this.getStatValue('cash_kill'), false) * 0.6));
-    this.spawnRing(en.x, en.y, '#F59E0B', 18);
+    this.spawnRing(en.x, en.y, '#F59E0B', 20);
   }
 
   private damageEnemy(en: EnemyEntity, rawDmg: number, isCrit: boolean, knockback: number): void {
@@ -1292,42 +1381,56 @@ export class BattleEngine {
     }
 
     let hitShield = false;
+    const hadShield = en.shield > 0;
     if (en.shield > 0) {
       hitShield = true;
       const absorbed = Math.min(en.shield, dmg);
       en.shield -= absorbed;
       dmg -= absorbed;
+      if (hadShield && en.shield <= 0) {
+        // Shield shatter burst!
+        this.spawnRing(en.x, en.y, '#38BDF8', en.radius * 1.9);
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          this.spawnParticle(en.x, en.y, Math.cos(a) * 95, Math.sin(a) * 95, 3.5, 0.28, '#38BDF8', 'spark');
+        }
+      }
     }
 
-    if (dmg > 0) {
-      en.hp -= dmg;
-    }
+    if (dmg > 0) en.hp -= dmg;
     en.hitFlash = 1.0;
 
-    // Knockback away from fortress (reduced on Mega Bosses so they feel heavy!)
     if (knockback > 0) {
       const dx = en.x - this.cx;
       const dy = en.y - this.cy;
       const d = Math.hypot(dx, dy) || 1;
-      const resist = en.isBoss ? 0.14 : en.type === 'shielded_tank' ? 0.45 : 1.0;
+      const resist = en.isBoss ? 0.14 : en.isElite ? 0.35 : en.type === 'shielded_tank' ? 0.45 : 1.0;
       en.vx += (dx / d) * knockback * 3.2 * resist * this.arenaScale;
       en.vy += (dy / d) * knockback * 3.2 * resist * this.arenaScale;
     }
 
     if (this.save.settings.damageNumbers) {
-      const col = hitShield ? '#06B6D4' : isCrit ? '#F59E0B' : '#FFFFFF';
+      const col = hitShield ? '#38BDF8' : isCrit ? '#FBBF24' : '#FFFFFF';
       const label = isCrit ? `${formatNumber(rawDmg)}!` : formatNumber(rawDmg);
-      this.spawnFloatingText(en.x + (Math.random() - 0.5) * 14, en.y - en.radius, label, col, isCrit ? 1.18 : 0.88);
+      this.spawnFloatingText(en.x + (Math.random() - 0.5) * 14, en.y - en.radius, label, col, isCrit ? 1.24 : 0.96);
     }
 
-    // Impact sparks
-    for (let i = 0; i < (isCrit ? 4 : 2); i++) {
+    for (let i = 0; i < (isCrit ? 5 : 2); i++) {
       const a = Math.random() * Math.PI * 2;
-      const s = 45 + Math.random() * 85;
-      this.spawnParticle(en.x, en.y, Math.cos(a) * s, Math.sin(a) * s, 2.5, 0.22, hitShield ? '#38BDF8' : isCrit ? '#FBBF24' : '#FB923C', 'spark');
+      const s = 48 + Math.random() * 95;
+      this.spawnParticle(
+        en.x,
+        en.y,
+        Math.cos(a) * s,
+        Math.sin(a) * s,
+        isCrit ? 3.2 : 2.4,
+        0.24,
+        hitShield ? '#38BDF8' : isCrit ? '#FBBF24' : '#FB923C',
+        'spark'
+      );
     }
 
-    audioEngine.playHit(hitShield);
+    audioEngine.playHit(hitShield, isCrit);
 
     if (en.hp <= 0) {
       this.killEnemy(en);
@@ -1342,44 +1445,55 @@ export class BattleEngine {
 
     this.cash += en.cashValue;
     this.spawnExplosion(en.x, en.y, en.isBoss);
+    if (en.isBoss || en.isElite || en.type === 'shielded_tank' || en.type === 'siege_artillery') {
+      this.spawnScorch(en.x, en.y, (en.isBoss ? 52 : 24) * this.arenaScale);
+    }
     audioEngine.playExplosion(en.isBoss);
     this.spawnArcPickup(en.x, en.y, 'cash');
 
-    // Coin drops (12% normal, 100% Boss)
     if (en.isBoss) {
       this.runBosses++;
       this.save.stats.bossesDefeated += 1;
+      // Juicy AAA Boss-Kill Hit-Stop + Chained Secondary Explosions!
+      this.hitStopTimer = 0.038;
+      for (let i = 0; i < 3; i++) {
+        this.spawnExplosion(en.x + (Math.random() - 0.5) * 44, en.y + (Math.random() - 0.5) * 44, false);
+      }
+      this.spawnRing(en.x, en.y, '#F59E0B', 110 * this.arenaScale);
+
       const bossCoins = getBossCoinReward(this.wave, this.save.selectedTier, this.getStatValue('coin_mult'));
       this.runCoins += bossCoins;
       this.save.coins += bossCoins;
       this.save.stats.totalCoinsEarned += bossCoins;
 
-      // Guaranteed Blueprint Drop on every Mega Boss kill!
       const bpGain = 1 + (Math.random() < (this.save.labLevels['boss_hunter'] || 0) * 0.08 ? 1 : 0);
       this.runBlueprints += bpGain;
       this.save.blueprints += bpGain;
 
-      for (let i = 0; i < 4; i++) this.spawnArcPickup(en.x, en.y, 'coin');
+      for (let i = 0; i < 5; i++) this.spawnArcPickup(en.x, en.y, 'coin');
       this.spawnArcPickup(en.x, en.y, 'blueprint');
-      this.addShake(10);
+      this.addShake(11);
       nativeService.haptic(false, this.save.settings.haptics);
-      this.cb.onToast(`MEGA BOSS DESTROYED! +${formatNumber(bossCoins)} Coins & +${bpGain} Blueprint!`, 'gold');
-    } else if (Math.random() < 0.13) {
+      this.cb.onToast(`MEGA BOSS DESTROYED! +${formatNumber(bossCoins)} Coins & +${bpGain} BP!`, 'gold');
+    } else if (en.isElite || Math.random() < 0.13) {
       const biome = BIOMES.find((b) => b.tier === this.save.selectedTier) || BIOMES[0];
-      const drop = Math.max(1, Math.ceil((1 + 0.14 * this.wave) * biome.coinMultiplier * this.getStatValue('coin_mult')));
+      const eliteMul = en.isElite ? 3 : 1;
+      const drop = Math.max(1, Math.ceil((1 + 0.14 * this.wave) * biome.coinMultiplier * this.getStatValue('coin_mult') * eliteMul));
       this.runCoins += drop;
       this.save.coins += drop;
       this.save.stats.totalCoinsEarned += drop;
       this.spawnArcPickup(en.x, en.y, 'coin');
+      if (en.isElite) {
+        this.spawnFloatingText(en.x, en.y - 16, `ELITE +${drop} COINS!`, '#FBBF24', 1.15);
+      }
     }
   }
 
-  private damageFortress(rawAtk: number, fromBoss: boolean, attacker: EnemyEntity | null): void {
+  private damageFortress(rawAtk: number, fromBoss: boolean, attacker: EnemyEntity | null, hitAngle: number): void {
     const armorPct = this.getStatValue('armor') / 100;
     let dmg = Math.max(1, rawAtk * (1 - armorPct));
     this.shieldHitCooldown = 2.6;
 
-    // Thorns reflection
     const thornsPct = this.getStatValue('thorns') / 100;
     if (attacker && attacker.active && thornsPct > 0) {
       this.damageEnemy(attacker, rawAtk * thornsPct * 2.5, false, 16);
@@ -1390,13 +1504,15 @@ export class BattleEngine {
       this.shield -= absorbed;
       dmg -= absorbed;
       this.shieldPulse = 1.0;
+      this.spawnShieldRipple(hitAngle);
+      audioEngine.playShieldDeflect();
     }
 
     if (dmg > 0) {
       this.hp = Math.max(0, this.hp - dmg);
-      this.addShake(fromBoss ? 8 : 3.2);
+      this.addShake(fromBoss ? 8.5 : 3.5);
       if (this.save.settings.damageNumbers) {
-        this.spawnFloatingText(this.cx, this.cy - 22, `-${formatNumber(dmg)}`, '#EF4444', 0.95);
+        this.spawnFloatingText(this.cx, this.cy - 24, `-${formatNumber(dmg)}`, '#EF4444', 1.05);
       }
     }
 
@@ -1411,16 +1527,26 @@ export class BattleEngine {
     }
   }
 
+  private spawnShieldRipple(angle: number): void {
+    const sr = this.shieldRipples.find((r) => !r.active);
+    if (!sr) return;
+    sr.active = true;
+    sr.angle = angle;
+    sr.life = 0.34;
+    sr.maxLife = 0.34;
+  }
+
   private triggerShockwaveBurst(radius: number, dmg: number, stun: boolean): void {
     this.spawnRing(this.cx, this.cy, stun ? '#06B6D4' : '#38BDF8', radius);
+    this.spawnRing(this.cx, this.cy, '#FFFFFF', radius * 0.65);
     for (const en of this.enemies) {
       if (!en.active) continue;
       if (Math.hypot(en.x - this.cx, en.y - this.cy) <= radius + en.radius) {
         if (stun) {
-          en.stunTimer = en.isBoss ? 1.1 : 2.5;
+          en.stunTimer = en.isBoss ? 1.15 : 2.5;
           en.shield = 0;
         }
-        this.damageEnemy(en, dmg, false, stun ? 55 : 38);
+        this.damageEnemy(en, dmg, false, stun ? 56 : 40);
       }
     }
   }
@@ -1430,10 +1556,11 @@ export class BattleEngine {
     this.supplyPod = {
       active: true,
       x: fromLeft ? -24 : this.width + 24,
-      y: this.height * (0.18 + Math.random() * 0.24),
+      y: this.height * (0.20 + Math.random() * 0.22),
       vx: (fromLeft ? 1 : -1) * (36 + Math.random() * 14) * this.arenaScale,
       vy: 8 * this.arenaScale,
       bobPhase: 0,
+      spawnAge: 0,
       rewardKind: Math.random() < 0.55 ? 'overdrive' : 'cash',
     };
   }
@@ -1442,18 +1569,19 @@ export class BattleEngine {
     const pod = this.supplyPod;
     pod.active = false;
     this.save.stats.supplyPodsCollected += 1;
-    audioEngine.playCoin();
+    audioEngine.playUpgradeClank();
     nativeService.haptic(false, this.save.settings.haptics);
-    this.spawnRing(pod.x, pod.y, '#10B981', 42 * this.arenaScale);
+    this.spawnRing(pod.x, pod.y, '#10B981', 48 * this.arenaScale);
+    this.coreScaleSpring.impulse(2.4);
 
     if (pod.rewardKind === 'overdrive') {
       this.overdriveTimer = 30;
-      this.spawnFloatingText(pod.x, pod.y, 'OVERDRIVE 30s!', '#F59E0B', 1.2);
+      this.spawnFloatingText(pod.x, pod.y, 'OVERDRIVE 30s!', '#FBBF24', 1.3);
       this.cb.onToast('SUPPLY POD: 30s OVERDRIVE FRENZY (+85% Fire Rate & +50% Cash)!', 'gold');
     } else {
-      const burst = Math.round(getWaveClearCash(this.wave, this.getStatValue('wave_bonus')) * 1.6);
+      const burst = Math.round(getWaveClearCash(this.wave, this.getStatValue('wave_bonus')) * 1.65);
       this.cash += burst;
-      this.spawnFloatingText(pod.x, pod.y, `+$${formatNumber(burst)}`, '#10B981', 1.2);
+      this.spawnFloatingText(pod.x, pod.y, `+$${formatNumber(burst)}`, '#10B981', 1.3);
       this.cb.onToast(`SUPPLY POD: +$${formatNumber(burst)} Tactical Cash!`, 'info');
     }
     this.emitHud();
@@ -1468,19 +1596,45 @@ export class BattleEngine {
       p.y = y;
       p.vx = 0;
       p.vy = 0;
-      p.size = (isBoss ? 86 : 38) * this.arenaScale;
-      p.life = isBoss ? 0.52 : 0.32;
+      p.size = (isBoss ? 94 : 42) * this.arenaScale;
+      p.life = isBoss ? 0.54 : 0.34;
       p.maxLife = p.life;
       p.color = '#F97316';
       p.angle = Math.random() * Math.PI * 2;
       p.spin = 0;
     }
-    const debrisCount = isBoss ? 18 : 6;
+    const debrisCount = isBoss ? 22 : 7;
     for (let i = 0; i < debrisCount; i++) {
       const a = Math.random() * Math.PI * 2;
-      const spd = (40 + Math.random() * (isBoss ? 150 : 85)) * this.arenaScale;
-      this.spawnParticle(x, y, Math.cos(a) * spd, Math.sin(a) * spd, isBoss ? 4.5 : 2.8, 0.38 + Math.random() * 0.25, i % 2 === 0 ? '#F97316' : '#334155', 'debris');
+      const spd = (45 + Math.random() * (isBoss ? 165 : 95)) * this.arenaScale;
+      this.spawnParticle(
+        x,
+        y,
+        Math.cos(a) * spd,
+        Math.sin(a) * spd,
+        isBoss ? 4.8 : 3.0,
+        0.40 + Math.random() * 0.28,
+        i % 2 === 0 ? '#F97316' : '#334155',
+        'debris'
+      );
     }
+  }
+
+  private spawnScorch(x: number, y: number, radius: number): void {
+    const p = this.allocParticle();
+    if (!p) return;
+    p.active = true;
+    p.kind = 'scorch';
+    p.x = x;
+    p.y = y;
+    p.vx = 0;
+    p.vy = 0;
+    p.size = radius;
+    p.life = 4.5;
+    p.maxLife = 4.5;
+    p.color = '#0F172A';
+    p.angle = Math.random() * Math.PI * 2;
+    p.spin = 0;
   }
 
   private spawnRing(x: number, y: number, color: string, maxRadius: number): void {
@@ -1493,8 +1647,8 @@ export class BattleEngine {
     p.vx = 0;
     p.vy = 0;
     p.size = maxRadius;
-    p.life = 0.34;
-    p.maxLife = 0.34;
+    p.life = 0.36;
+    p.maxLife = 0.36;
     p.color = color;
     p.angle = 0;
     p.spin = 0;
@@ -1514,7 +1668,7 @@ export class BattleEngine {
     p.color = color;
     p.kind = kind;
     p.angle = Math.random() * Math.PI * 2;
-    p.spin = (Math.random() - 0.5) * 10;
+    p.spin = (Math.random() - 0.5) * 14;
   }
 
   private spawnFloatingText(x: number, y: number, text: string, color: string, scale: number): void {
@@ -1523,12 +1677,12 @@ export class BattleEngine {
     ft.active = true;
     ft.x = x;
     ft.y = y;
-    ft.vy = -34;
+    ft.vy = -38;
     ft.text = text;
     ft.color = color;
     ft.scale = scale;
-    ft.life = 0.72;
-    ft.maxLife = 0.72;
+    ft.life = 0.78;
+    ft.maxLife = 0.78;
   }
 
   private spawnArcPickup(x: number, y: number, kind: ArcPickup['kind']): void {
@@ -1537,12 +1691,12 @@ export class BattleEngine {
     pk.active = true;
     pk.sx = x;
     pk.sy = y;
-    pk.tx = kind === 'cash' ? this.width * 0.36 : this.width * 0.62;
+    pk.tx = kind === 'cash' ? this.width * 0.16 : kind === 'coin' ? this.width * 0.36 : this.width * 0.52;
     pk.ty = 26;
-    pk.cx = (x + pk.tx) * 0.5 + (Math.random() - 0.5) * 90;
-    pk.cy = Math.min(y, pk.ty) - 45;
+    pk.cx = (x + pk.tx) * 0.5 + (Math.random() - 0.5) * 95;
+    pk.cy = Math.min(y, pk.ty) - 48;
     pk.t = 0;
-    pk.duration = 0.58 + Math.random() * 0.16;
+    pk.duration = 0.54 + Math.random() * 0.15;
     pk.kind = kind;
   }
 
@@ -1578,7 +1732,7 @@ export class BattleEngine {
 
   private addShake(mag: number): void {
     if (!this.save.settings.screenShake) return;
-    this.shakeMag = Math.min(12, Math.max(this.shakeMag, mag));
+    this.shakeMag = Math.min(13, Math.max(this.shakeMag, mag));
   }
 
   public getSnapshot(): BattleSnapshot {
@@ -1628,14 +1782,13 @@ export class BattleEngine {
     this.cb.onHudTick(this.getSnapshot());
   }
 
-  // ==================== RENDERING (60 FPS LAYERED SPRITE PIPELINE) ====================
+  // ==================== RENDERING (AAA 60 FPS LAYERED VFX PIPELINE) ====================
 
   private render(): void {
     const ctx = this.ctx;
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // Subtle camera shake on Boss hits / explosions
     if (this.shakeMag > 0.2) {
       ctx.translate((Math.random() - 0.5) * this.shakeMag, (Math.random() - 0.5) * this.shakeMag);
     }
@@ -1643,7 +1796,7 @@ export class BattleEngine {
     const biome = BIOMES.find((b) => b.tier === this.save.selectedTier) || BIOMES[0];
     const isDark = this.save.settings.theme === 'dark';
 
-    // 1. Layered Outpost Arena Background (cover crop centered on landing pad!)
+    // 1. Outpost Arena Background
     const bgImg = biome.bgAsset === 'dusk' ? this.atlas.bgDusk : this.atlas.bgDaylight;
     if (bgImg) {
       const scale = Math.max(this.width / bgImg.width, this.height / bgImg.height);
@@ -1655,7 +1808,7 @@ export class BattleEngine {
         ctx.fillRect(0, 0, this.width, this.height);
       }
       if (isDark) {
-        ctx.fillStyle = 'rgba(11, 18, 30, 0.34)';
+        ctx.fillStyle = 'rgba(10, 17, 30, 0.36)';
         ctx.fillRect(0, 0, this.width, this.height);
       }
     } else {
@@ -1663,7 +1816,17 @@ export class BattleEngine {
       ctx.fillRect(0, 0, this.width, this.height);
     }
 
-    // 2. Ambient atmospheric drifting dust / cloud wisps
+    // 2. Ground Scorch Craters (rendered directly on plateau under units!)
+    for (const pt of this.particles) {
+      if (!pt.active || pt.kind !== 'scorch') continue;
+      const alpha = clamp01(pt.life / pt.maxLife) * 0.42;
+      ctx.fillStyle = `rgba(15, 23, 42, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Atmospheric Drifting Dust
     ctx.save();
     for (const d of this.dustMotes) {
       const x = ((d.x * this.width + this.cloudOffset * d.s * 30) % (this.width + 40)) - 20;
@@ -1675,69 +1838,80 @@ export class BattleEngine {
     }
     ctx.restore();
 
-    // 3. Tactical Engagement Range Ring
+    // 4. Tactical Engagement Range Ring + Live Rotating Radar Sweep!
     const range = this.getRangePx();
     ctx.save();
-    ctx.strokeStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.58)' : 'rgba(14, 165, 233, 0.42)';
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.65)' : 'rgba(14, 165, 233, 0.46)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([9, 6]);
     ctx.beginPath();
     ctx.arc(this.cx, this.cy, range, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.05)' : 'rgba(14, 165, 233, 0.045)';
+    ctx.fillStyle = this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.055)' : 'rgba(14, 165, 233, 0.045)';
+    ctx.fill();
+
+    // Subtle rotating radar wedge
+    const rGrad = ctx.createRadialGradient(this.cx, this.cy, 20, this.cx, this.cy, range);
+    rGrad.addColorStop(0, 'rgba(56, 189, 248, 0.0)');
+    rGrad.addColorStop(1, this.overdriveTimer > 0 ? 'rgba(245, 158, 11, 0.14)' : 'rgba(56, 189, 248, 0.12)');
+    ctx.fillStyle = rGrad;
+    ctx.beginPath();
+    ctx.moveTo(this.cx, this.cy);
+    ctx.arc(this.cx, this.cy, range, this.radarAngle - 0.42, this.radarAngle);
+    ctx.closePath();
     ctx.fill();
     ctx.restore();
 
-    // 4. Bastion Core Fortress + Modular Attachments
+    // 5. Bastion Core Fortress + Modular Attachments + Spring Tweens
     this.renderFortress(ctx);
 
-    // 5. Enemies & Mega Bosses
+    // 6. Enemies, Elites & Mega Bosses
     this.renderEnemies(ctx);
 
-    // 6. Orbital Railgun Laser Sweep
+    // 7. Orbital Railgun Laser Sweep
     if (this.laserFx.active) {
       this.renderOrbitalLaser(ctx);
     }
 
-    // 7. Projectiles & Trails
+    // 8. Projectiles & Luminous Trails
     this.renderProjectiles(ctx);
 
-    // 8. Particles, Shockwave Rings & 4-Frame Explosions
+    // 9. Particles, Shell Casings, Rings & 4-Frame Explosions
     this.renderParticles(ctx);
 
-    // 9. Supply Air-Drop Pod (Tappable!)
+    // 10. Supply Air-Drop Pod
     if (this.supplyPod.active) {
       this.renderSupplyPod(ctx);
     }
 
-    // 10. Arcing Coins / Cash / Blueprints flying to HUD
+    // 11. Arcing Coins / Cash / Blueprints
     this.renderArcPickups(ctx);
 
-    // 11. Floating Damage / Crit / Wave Numbers
+    // 12. Floating Damage / Crit Numbers
     this.renderFloatingTexts(ctx);
 
-    // 12. Boss Warning Strobe Overlay
+    // 13. Boss Warning Strobe
     if (this.bossWarningTimer > 0) {
       const pulse = 0.5 + 0.5 * Math.sin(this.bossWarningTimer * 18);
-      ctx.fillStyle = `rgba(220, 38, 38, ${0.14 * pulse})`;
+      ctx.fillStyle = `rgba(220, 38, 38, ${0.16 * pulse})`;
       ctx.fillRect(0, 0, this.width, this.height);
       ctx.save();
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-      ctx.fillRect(0, this.height * 0.24 - 22, this.width, 44);
+      ctx.fillStyle = 'rgba(11, 18, 32, 0.92)';
+      ctx.fillRect(0, this.height * 0.25 - 26, this.width, 52);
       ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.moveTo(0, this.height * 0.24 - 22);
-      ctx.lineTo(this.width, this.height * 0.24 - 22);
-      ctx.moveTo(0, this.height * 0.24 + 22);
-      ctx.lineTo(this.width, this.height * 0.24 + 22);
+      ctx.moveTo(0, this.height * 0.25 - 26);
+      ctx.lineTo(this.width, this.height * 0.25 - 26);
+      ctx.moveTo(0, this.height * 0.25 + 26);
+      ctx.lineTo(this.width, this.height * 0.25 + 26);
       ctx.stroke();
-      ctx.fillStyle = '#FCA5A5';
-      ctx.font = `800 ${Math.round(13 * this.arenaScale)}px "Space Grotesk", system-ui, sans-serif`;
+      ctx.fillStyle = '#FEE2E2';
+      ctx.font = `900 ${Math.round(14.5 * this.arenaScale)}px "Bahnschrift", system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`⚠ MEGA BOSS INBOUND: ${this.activeBossName}`, this.cx, this.height * 0.24);
+      ctx.fillText(`⚠ MEGA BOSS INBOUND: ${this.activeBossName}`, this.cx, this.height * 0.25);
       ctx.restore();
     }
 
@@ -1746,22 +1920,23 @@ export class BattleEngine {
 
   private renderFortress(ctx: CanvasRenderingContext2D): void {
     const s = this.arenaScale;
-    const baseSize = 72 * s;
+    const breath = 1 + Math.sin(this.runElapsedSec * 3.2) * 0.015;
+    const corePop = Math.max(0.85, Math.min(1.22, this.coreScaleSpring.value)) * breath;
+    const baseSize = 74 * s * corePop;
 
     // Ground contact shadow
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
     ctx.beginPath();
     ctx.ellipse(this.cx, this.cy + 5 * s, baseSize * 0.48, baseSize * 0.42, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Shockwave Ring Emitter attachment (under chassis when Pulse Lv>=1 or EMP unlocked)
+    // Shockwave Ring Emitter attachment
     if ((this.upgradeLevels['shockwave'] || 0) > 0 || (this.save.superWeaponLevels.emp_shockwave || 0) > 0) {
       if (this.atlas.turrets) {
-        const emSize = 84 * s;
+        const emSize = 86 * s * corePop;
         ctx.save();
         ctx.translate(this.cx, this.cy);
-        ctx.rotate(this.runElapsedSec * 0.35);
-        // Row 2 Cell 3 = (2*192, 192)
+        ctx.rotate(this.runElapsedSec * 0.42);
         ctx.drawImage(this.atlas.turrets, 384, 192, 192, 192, -emSize * 0.5, -emSize * 0.5, emSize, emSize);
         ctx.restore();
       }
@@ -1775,81 +1950,84 @@ export class BattleEngine {
         tierIdx * 256, 0, 256, 256,
         this.cx - baseSize * 0.5, this.cy - baseSize * 0.5, baseSize, baseSize
       );
-    } else {
-      ctx.fillStyle = '#475569';
-      ctx.beginPath();
-      ctx.arc(this.cx, this.cy, 28 * s, 0, Math.PI * 2);
-      ctx.fill();
     }
 
-    // Side-mounted Homing Missile Pod (visibly attaches when unlocked!)
+    // Side-mounted Homing Missile Pod
     if ((this.save.superWeaponLevels.missile_barrage || 0) > 0 && this.atlas.turrets) {
-      const mSize = 30 * s;
+      const mSize = 32 * s * corePop;
       ctx.save();
-      ctx.translate(this.cx - 26 * s, this.cy + 6 * s);
+      ctx.translate(this.cx - 27 * s, this.cy + 6 * s);
       ctx.drawImage(this.atlas.turrets, 384, 0, 192, 192, -mSize * 0.5, -mSize * 0.5, mSize, mSize);
       ctx.restore();
     }
 
-    // Side-mounted Railgun Laser Module (visibly attaches when unlocked!)
+    // Side-mounted Railgun Laser Module
     if ((this.save.superWeaponLevels.orbital_laser || 0) > 0 && this.atlas.turrets) {
-      const rSize = 32 * s;
+      const rSize = 34 * s * corePop;
       ctx.save();
-      ctx.translate(this.cx + 26 * s, this.cy + 6 * s);
+      ctx.translate(this.cx + 27 * s, this.cy + 6 * s);
       ctx.drawImage(this.atlas.turrets, 192, 0, 192, 192, -rSize * 0.5, -rSize * 0.5, rSize, rSize);
       ctx.restore();
     }
 
-    // Primary Rotating Twin Autocannon Turret (sprite faces UP -> rotate by turretAngle + PI/2)
+    // Primary Rotating Twin Autocannon with Spring Recoil!
     ctx.save();
     ctx.translate(this.cx, this.cy);
     ctx.rotate(this.turretAngle + Math.PI / 2);
-    const tSize = 54 * s;
-    const recoilY = this.turretRecoil;
+    const tSize = 56 * s;
+    const recoilY = Math.max(-2, Math.min(9 * s, this.recoilSpring.value));
     if (this.atlas.turrets) {
       ctx.drawImage(this.atlas.turrets, 0, 0, 192, 192, -tSize * 0.5, -tSize * 0.54 + recoilY, tSize, tSize);
-    } else {
-      ctx.fillStyle = '#0EA5E9';
-      ctx.fillRect(-8 * s, -22 * s + recoilY, 16 * s, 32 * s);
     }
 
-    // Twin Muzzle Flashes
+    // Twin Muzzle Flashes + Directional Light Cone
     if (this.muzzleFlash > 0.05) {
       ctx.globalAlpha = this.muzzleFlash;
-      ctx.fillStyle = this.overdriveTimer > 0 ? '#FBBF24' : '#38BDF8';
-      for (const ox of [-6 * s, 6 * s]) {
+      const mfCol = this.overdriveTimer > 0 ? '#FBBF24' : '#38BDF8';
+      for (const ox of [-6.2 * s, 6.2 * s]) {
+        const cone = ctx.createRadialGradient(ox, -28 * s + recoilY, 2, ox, -36 * s + recoilY, 18 * s);
+        cone.addColorStop(0, '#FFFFFF');
+        cone.addColorStop(0.4, mfCol);
+        cone.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = cone;
         ctx.beginPath();
-        ctx.arc(ox, -25 * s + recoilY, 6.5 * s * this.muzzleFlash, 0, Math.PI * 2);
+        ctx.arc(ox, -28 * s + recoilY, 15 * s * this.muzzleFlash, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#FFFFFF';
-        ctx.beginPath();
-        ctx.arc(ox, -25 * s + recoilY, 3 * s * this.muzzleFlash, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = this.overdriveTimer > 0 ? '#FBBF24' : '#38BDF8';
       }
     }
     ctx.restore();
 
-    // Energy Shield Dome around Core
+    // Energy Shield Dome + Directional Impact Ripples!
     if (this.shield > 0.5) {
       const ratio = Math.min(1, this.shield / Math.max(1, this.maxShield));
-      const shR = 44 * s;
+      const shR = 46 * s;
       ctx.save();
-      ctx.strokeStyle = `rgba(14, 165, 233, ${0.35 + ratio * 0.35 + this.shieldPulse * 0.3})`;
-      ctx.lineWidth = 2.2 + this.shieldPulse * 2;
+      ctx.strokeStyle = `rgba(14, 165, 233, ${0.38 + ratio * 0.35 + this.shieldPulse * 0.3})`;
+      ctx.lineWidth = 2.4 + this.shieldPulse * 2.2;
       ctx.fillStyle = `rgba(56, 189, 248, ${0.08 + this.shieldPulse * 0.16})`;
       ctx.beginPath();
       ctx.arc(this.cx, this.cy, shR, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+
+      // Localized bright arc ripples at the exact angle an enemy hit the shield!
+      for (const sr of this.shieldRipples) {
+        if (!sr.active) continue;
+        const a = sr.life / sr.maxLife;
+        ctx.strokeStyle = `rgba(186, 230, 253, ${a})`;
+        ctx.lineWidth = 4.5 * a;
+        ctx.beginPath();
+        ctx.arc(this.cx, this.cy, shR + (1 - a) * 5, sr.angle - 0.55, sr.angle + 0.55);
+        ctx.stroke();
+      }
       ctx.restore();
     }
 
-    // Orbiting Defense Drones (1-3 physical drones!)
+    // Orbiting Defense Drones
     const droneCount = this.getActiveDroneCount();
     if (droneCount > 0) {
-      const orbitR = 54 * s;
-      const dSize = 26 * s;
+      const orbitR = 56 * s;
+      const dSize = 27 * s;
       for (let i = 0; i < droneCount; i++) {
         const ang = this.droneOrbitAngle + (i * Math.PI * 2) / droneCount;
         const dx = this.cx + Math.cos(ang) * orbitR;
@@ -1859,11 +2037,6 @@ export class BattleEngine {
         ctx.rotate(ang + Math.PI / 2);
         if (this.atlas.turrets) {
           ctx.drawImage(this.atlas.turrets, 0, 192, 192, 192, -dSize * 0.5, -dSize * 0.5, dSize, dSize);
-        } else {
-          ctx.fillStyle = '#0EA5E9';
-          ctx.beginPath();
-          ctx.arc(0, 0, 7 * s, 0, Math.PI * 2);
-          ctx.fill();
         }
         ctx.restore();
       }
@@ -1874,19 +2047,28 @@ export class BattleEngine {
     for (const en of this.enemies) {
       if (!en.active) continue;
 
+      const pop = Ease.outBack(clamp01(en.spawnAge * 3.8));
+      const drawSize = en.radius * (en.isBoss ? 2.55 : 2.4) * pop;
+
       // Ground shadow
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.25)';
       ctx.beginPath();
-      ctx.ellipse(en.x, en.y + en.radius * 0.35, en.radius * 0.85, en.radius * 0.52, 0, 0, Math.PI * 2);
+      ctx.ellipse(en.x, en.y + en.radius * 0.35, en.radius * 0.85 * pop, en.radius * 0.52 * pop, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const sheet = this.atlas.enemies[en.type];
-      const drawSize = en.radius * (en.isBoss ? 2.5 : 2.35);
+      // Elite Golden Aura Ring
+      if (en.isElite) {
+        const ep = 0.6 + 0.4 * Math.sin(this.runElapsedSec * 8);
+        ctx.strokeStyle = `rgba(251, 191, 36, ${0.7 * ep})`;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(en.x, en.y, en.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
+      const sheet = this.atlas.enemies[en.type];
       ctx.save();
       ctx.translate(en.x, en.y);
-      // Regular enemies face RIGHT (+X) in sprite sheet -> rotate by en.angle
-      // Bosses face DOWN (+Y) in sprite sheet -> rotate by en.angle - PI/2
       ctx.rotate(en.isBoss ? en.angle - Math.PI / 2 : en.angle);
 
       if (sheet) {
@@ -1894,45 +2076,37 @@ export class BattleEngine {
         const cell = en.isBoss ? 256 : 128;
         const fIdx = Math.floor(en.animTime) % frames;
         ctx.drawImage(sheet, fIdx * cell, 0, cell, cell, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
-      } else {
-        ctx.fillStyle = en.isBoss ? '#DC2626' : '#EF4444';
-        ctx.beginPath();
-        ctx.arc(0, 0, en.radius, 0, Math.PI * 2);
-        ctx.fill();
       }
 
-      // Crisp hit-flash overlay
       if (en.hitFlash > 0.05) {
         ctx.globalCompositeOperation = 'lighter';
-        ctx.fillStyle = `rgba(255, 255, 255, ${en.hitFlash * 0.6})`;
+        ctx.fillStyle = `rgba(255, 255, 255, ${en.hitFlash * 0.65})`;
         ctx.beginPath();
-        ctx.arc(0, 0, en.radius * 0.9, 0, Math.PI * 2);
+        ctx.arc(0, 0, en.radius * 0.92, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // EMP Stun electric ring
       if (en.stunTimer > 0) {
         ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.arc(0, 0, en.radius + 4, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
 
-      // Compact HP & Shield micro-bar for damaged enemies / bosses
-      if (en.hp < en.maxHp || en.shield > 0 || en.isBoss) {
-        const bw = en.isBoss ? 64 * this.arenaScale : 26 * this.arenaScale;
-        const bh = en.isBoss ? 6 : 3.5;
+      if (en.hp < en.maxHp || en.shield > 0 || en.isBoss || en.isElite) {
+        const bw = (en.isBoss ? 68 : en.isElite ? 38 : 28) * this.arenaScale;
+        const bh = en.isBoss ? 7 : 4;
         const bx = en.x - bw * 0.5;
-        const by = en.y - en.radius - (en.isBoss ? 12 : 8);
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        const by = en.y - en.radius - (en.isBoss ? 14 : 9);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
         ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
-        ctx.fillStyle = en.isBoss ? '#EF4444' : '#F43F5E';
+        ctx.fillStyle = en.isBoss ? '#EF4444' : en.isElite ? '#F59E0B' : '#F43F5E';
         ctx.fillRect(bx, by, bw * Math.max(0, en.hp / Math.max(1, en.maxHp)), bh);
         if (en.maxShield > 0 && en.shield > 0) {
           ctx.fillStyle = '#38BDF8';
-          ctx.fillRect(bx, by - 3, bw * Math.max(0, en.shield / en.maxShield), 2.5);
+          ctx.fillRect(bx, by - 3.5, bw * Math.max(0, en.shield / en.maxShield), 3);
         }
       }
     }
@@ -1945,15 +2119,12 @@ export class BattleEngine {
     ctx.translate(this.cx, this.cy);
     ctx.rotate(this.laserFx.angle);
     ctx.globalAlpha = alpha;
-    // Outer cyan glow
-    ctx.fillStyle = 'rgba(14, 165, 233, 0.42)';
-    ctx.fillRect(16, -15 * this.arenaScale, len, 30 * this.arenaScale);
-    // Mid bright plasma
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
-    ctx.fillRect(16, -7 * this.arenaScale, len, 14 * this.arenaScale);
-    // White-hot core
+    ctx.fillStyle = 'rgba(14, 165, 233, 0.44)';
+    ctx.fillRect(16, -17 * this.arenaScale, len, 34 * this.arenaScale);
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.88)';
+    ctx.fillRect(16, -8 * this.arenaScale, len, 16 * this.arenaScale);
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(16, -2.5 * this.arenaScale, len, 5 * this.arenaScale);
+    ctx.fillRect(16, -3 * this.arenaScale, len, 6 * this.arenaScale);
     ctx.restore();
   }
 
@@ -1964,9 +2135,9 @@ export class BattleEngine {
       if (p.kind === 'enemy_shell') {
         ctx.fillStyle = '#EF4444';
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 4.5 * this.arenaScale, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, 5 * this.arenaScale, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = '#FCA5A5';
+        ctx.strokeStyle = '#FECACA';
         ctx.lineWidth = 2;
         ctx.stroke();
       } else if (p.kind === 'missile') {
@@ -1974,13 +2145,12 @@ export class BattleEngine {
         ctx.translate(p.x, p.y);
         ctx.rotate(ang);
         ctx.fillStyle = '#F59E0B';
-        ctx.fillRect(-7 * this.arenaScale, -2.6 * this.arenaScale, 12 * this.arenaScale, 5.2 * this.arenaScale);
+        ctx.fillRect(-8 * this.arenaScale, -3 * this.arenaScale, 13 * this.arenaScale, 6 * this.arenaScale);
         ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(2 * this.arenaScale, -1.6 * this.arenaScale, 4 * this.arenaScale, 3.2 * this.arenaScale);
+        ctx.fillRect(2 * this.arenaScale, -1.8 * this.arenaScale, 4.5 * this.arenaScale, 3.6 * this.arenaScale);
       } else {
-        // Bright tracer trail + luminous bolt
         ctx.strokeStyle = p.isCrit ? '#F59E0B' : p.kind === 'drone' ? '#22D3EE' : '#0EA5E9';
-        ctx.lineWidth = (p.isCrit ? 3.8 : 2.6) * this.arenaScale;
+        ctx.lineWidth = (p.isCrit ? 4.2 : 2.8) * this.arenaScale;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(p.px, p.py);
@@ -1989,7 +2159,7 @@ export class BattleEngine {
 
         ctx.fillStyle = '#FFFFFF';
         ctx.beginPath();
-        ctx.arc(p.x, p.y, (p.isCrit ? 3.2 : 2.1) * this.arenaScale, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, (p.isCrit ? 3.5 : 2.3) * this.arenaScale, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -1998,7 +2168,7 @@ export class BattleEngine {
 
   private renderParticles(ctx: CanvasRenderingContext2D): void {
     for (const pt of this.particles) {
-      if (!pt.active) continue;
+      if (!pt.active || pt.kind === 'scorch') continue;
       const t = 1 - pt.life / pt.maxLife;
       ctx.save();
       if (pt.kind === 'explosion') {
@@ -2008,20 +2178,26 @@ export class BattleEngine {
           ctx.rotate(pt.angle);
           ctx.globalAlpha = Math.max(0, 1 - t * 0.45);
           ctx.drawImage(this.atlas.vfx, frame * 128, 0, 128, 128, -pt.size * 0.5, -pt.size * 0.5, pt.size, pt.size);
-        } else {
-          ctx.globalAlpha = 1 - t;
-          ctx.fillStyle = '#F97316';
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, pt.size * 0.4 * (0.4 + t), 0, Math.PI * 2);
-          ctx.fill();
         }
       } else if (pt.kind === 'ring') {
         ctx.globalAlpha = Math.max(0, 1 - t);
         ctx.strokeStyle = pt.color;
-        ctx.lineWidth = Math.max(1.5, 4.5 * (1 - t));
+        ctx.lineWidth = Math.max(1.8, 5.2 * (1 - t));
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, pt.size * (0.15 + 0.85 * t), 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, pt.size * Ease.outCubic(0.15 + 0.85 * t), 0, Math.PI * 2);
         ctx.stroke();
+      } else if (pt.kind === 'casing') {
+        ctx.globalAlpha = Math.max(0, 1 - t);
+        ctx.fillStyle = pt.color;
+        ctx.translate(pt.x, pt.y);
+        ctx.rotate(pt.angle);
+        ctx.fillRect(-pt.size * 0.7, -pt.size * 0.3, pt.size * 1.4, pt.size * 0.6);
+      } else if (pt.kind === 'trail' || pt.kind === 'smoke') {
+        ctx.globalAlpha = Math.max(0, (1 - t) * 0.75);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.size * (1 + t * 0.6), 0, Math.PI * 2);
+        ctx.fill();
       } else {
         ctx.globalAlpha = Math.max(0, 1 - t);
         ctx.fillStyle = pt.color;
@@ -2035,50 +2211,56 @@ export class BattleEngine {
 
   private renderSupplyPod(ctx: CanvasRenderingContext2D): void {
     const pod = this.supplyPod;
-    const bob = Math.sin(pod.bobPhase) * 4 * this.arenaScale;
-    const sz = 44 * this.arenaScale;
+    const pop = Ease.outBack(clamp01(pod.spawnAge * 3));
+    const bob = Math.sin(pod.bobPhase) * 4.5 * this.arenaScale;
+    const sz = 48 * this.arenaScale * pop;
     const py = pod.y + bob;
 
     ctx.save();
-    // Pulsing green/gold callout beacon ring so player immediately spots it!
     const pulse = 0.5 + 0.5 * Math.sin(pod.bobPhase * 2);
-    ctx.strokeStyle = pod.rewardKind === 'overdrive' ? `rgba(245, 158, 11, ${0.45 + pulse * 0.5})` : `rgba(16, 185, 129, ${0.45 + pulse * 0.5})`;
-    ctx.lineWidth = 2.4;
+    ctx.strokeStyle =
+      pod.rewardKind === 'overdrive'
+        ? `rgba(245, 158, 11, ${0.55 + pulse * 0.45})`
+        : `rgba(16, 185, 129, ${0.55 + pulse * 0.45})`;
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(pod.x, py, 24 * this.arenaScale + pulse * 5, 0, Math.PI * 2);
+    ctx.arc(pod.x, py, 27 * this.arenaScale + pulse * 6, 0, Math.PI * 2);
     ctx.stroke();
 
     if (this.atlas.turrets) {
-      // Row 2 Cell 2 = (192, 192)
       ctx.drawImage(this.atlas.turrets, 192, 192, 192, 192, pod.x - sz * 0.5, py - sz * 0.5, sz, sz);
     }
     ctx.fillStyle = '#0F172A';
-    ctx.font = `800 ${Math.round(9 * this.arenaScale)}px "Space Grotesk", system-ui, sans-serif`;
+    ctx.fillRect(pod.x - 24 * this.arenaScale, py + sz * 0.46, 48 * this.arenaScale, 16 * this.arenaScale);
+    ctx.fillStyle = '#FDE68A';
+    ctx.font = `900 ${Math.round(11 * this.arenaScale)}px "Bahnschrift", system-ui, sans-serif`;
     ctx.textAlign = 'center';
-    ctx.fillText('TAP!', pod.x, py + sz * 0.62);
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TAP!', pod.x, py + sz * 0.46 + 8 * this.arenaScale);
     ctx.restore();
   }
 
   private renderArcPickups(ctx: CanvasRenderingContext2D): void {
     for (const pk of this.pickups) {
       if (!pk.active) continue;
-      const u = 1 - pk.t;
-      const x = u * u * pk.sx + 2 * u * pk.t * pk.cx + pk.t * pk.t * pk.tx;
-      const y = u * u * pk.sy + 2 * u * pk.t * pk.cy + pk.t * pk.t * pk.ty;
+      const t = Ease.inOutCubic(pk.t);
+      const u = 1 - t;
+      const x = u * u * pk.sx + 2 * u * t * pk.cx + t * t * pk.tx;
+      const y = u * u * pk.sy + 2 * u * t * pk.cy + t * t * pk.ty;
       ctx.save();
       if (pk.kind === 'coin' && this.atlas.vfx) {
-        const sz = 18 * this.arenaScale;
+        const sz = 20 * this.arenaScale;
         ctx.drawImage(this.atlas.vfx, 256, 128, 128, 128, x - sz * 0.5, y - sz * 0.5, sz, sz);
       } else if (pk.kind === 'blueprint' && this.atlas.vfx) {
-        const sz = 22 * this.arenaScale;
+        const sz = 24 * this.arenaScale;
         ctx.drawImage(this.atlas.vfx, 384, 128, 128, 128, x - sz * 0.5, y - sz * 0.5, sz, sz);
       } else {
         ctx.fillStyle = '#10B981';
         ctx.beginPath();
-        ctx.arc(x, y, 4.2 * this.arenaScale, 0, Math.PI * 2);
+        ctx.arc(x, y, 4.8 * this.arenaScale, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#ECFDF5';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
       ctx.restore();
@@ -2091,12 +2273,14 @@ export class BattleEngine {
     ctx.textBaseline = 'middle';
     for (const ft of this.floatTexts) {
       if (!ft.active) continue;
-      const alpha = Math.min(1, (ft.life / ft.maxLife) * 1.6);
+      const age = 1 - ft.life / ft.maxLife;
+      const pop = age < 0.18 ? Ease.outBack(age / 0.18) : 1;
+      const alpha = Math.min(1, (ft.life / ft.maxLife) * 1.65);
       ctx.globalAlpha = alpha;
-      const px = Math.round(12 * ft.scale * this.arenaScale);
-      ctx.font = `800 ${px}px "Space Grotesk", system-ui, sans-serif`;
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+      const px = Math.round(14 * ft.scale * pop * this.arenaScale);
+      ctx.font = `900 ${px}px "Bahnschrift", system-ui, sans-serif`;
+      ctx.lineWidth = 3.6;
+      ctx.strokeStyle = 'rgba(11, 18, 32, 0.92)';
       ctx.strokeText(ft.text, ft.x, ft.y);
       ctx.fillStyle = ft.color;
       ctx.fillText(ft.text, ft.x, ft.y);

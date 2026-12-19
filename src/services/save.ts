@@ -30,6 +30,7 @@ export function createDefaultSave(): SaveData {
     claimedAchievements: [],
     dailyLastClaimDate: '',
     dailyStreak: 0,
+    introSeen: false,
     onboardingDone: false,
     removeAdsOwned: false,
     selectedSpeed: 1,

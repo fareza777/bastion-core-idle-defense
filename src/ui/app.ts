@@ -39,6 +39,7 @@ import {
   SaveData,
   SuperWeaponId,
 } from '../types/game';
+import { playCinematicIntro } from './cinematicIntro';
 
 export class BastionApp {
   private root: HTMLElement;
@@ -116,9 +117,17 @@ export class BastionApp {
     this.atlas = await atlasPromise;
     await nativePromise;
 
+    // 3. Play Cinematic Intro with English Commander Voice-Over on first launch!
+    if (!this.save.introSeen) {
+      await playCinematicIntro(this.atlas, this.save.settings.muted, this.save.settings.sfxVolume);
+      this.save.introSeen = true;
+      persistSave(this.save);
+    }
+
     const canvas = document.getElementById('battle-canvas') as HTMLCanvasElement;
     this.engine = new BattleEngine(canvas, this.atlas, this.save, {
       onHudTick: (snap) => this.updateHud(snap),
+      onPickupArrived: (kind) => this.popHudPill(kind),
       onWaveCleared: (wave, freeName) => {
         if (freeName) {
           this.showToast(`AUTO-FABRICATOR: Free +1 ${freeName}!`, 'gold');
@@ -205,8 +214,8 @@ export class BastionApp {
       el.className = 'splash-overlay splash-f7';
       el.innerHTML = `
         <video id="f7-splash-vid" playsinline muted autoplay preload="auto" poster="./assets/brand/f7_final_frame.png">
-          <source src="./assets/brand/f7_splash_portrait.webm" type="video/webm" />
           <source src="./assets/brand/f7_splash_portrait.mp4" type="video/mp4" />
+          <source src="./assets/brand/f7_splash_portrait.webm" type="video/webm" />
         </video>
         <div class="splash-skip-hint">F7 Developer • Tap to Skip</div>
       `;
@@ -622,11 +631,25 @@ export class BastionApp {
     this.engine.cash -= totalCost;
     this.engine.upgradeLevels[id] = lv + count;
     this.save.stats.totalUpgradesBought += count;
-    audioEngine.playUiClick(true);
+    audioEngine.playUpgradeClank();
     nativeService.haptic(true, this.save.settings.haptics);
     this.engine.onUpgradePurchased(id);
     this.refreshInRunButtonStates();
+    const card = this.elConsoleBody.querySelector(`.upg-card[data-upg="${id}"]`);
+    if (card) {
+      card.classList.remove('bought-pop');
+      void (card as HTMLElement).offsetWidth;
+      card.classList.add('bought-pop');
+    }
     this.updateDots();
+  }
+
+  private popHudPill(kind: 'cash' | 'coin' | 'blueprint'): void {
+    const el = kind === 'cash' ? this.elCash.parentElement : kind === 'coin' ? this.elCoins.parentElement : this.elBp.parentElement;
+    if (!el) return;
+    el.classList.remove('hud-pop');
+    void el.offsetWidth;
+    el.classList.add('hud-pop');
   }
 
   private renderMetaTab(): void {
@@ -662,7 +685,7 @@ export class BastionApp {
                     </div>
                   </div>
                 </div>
-                <div style="font-size:9.5px;color:var(--text-muted);display:flex;justify-content:space-between;">
+                <div style="font-size:11.5px;color:var(--text-muted);display:flex;justify-content:space-between;font-weight:700;">
                   <span>Permanent</span>
                   <span>${nextM ? `2x at Lv ${nextM}` : 'All 2x Earned'}</span>
                 </div>
@@ -680,7 +703,7 @@ export class BastionApp {
       innerHtml = `
         <div class="subbar-row">
           <span class="subbar-title">Offline Research Queue (${usedSlots}/${maxSlots} Active)</span>
-          <span style="font-size:10px;color:var(--accent-cyan);font-weight:800;">Runs 24/7 Offline</span>
+          <span style="font-size:11.5px;color:var(--accent-cyan);font-weight:900;">Runs 24/7 Offline</span>
         </div>
         <div class="upgrade-grid single-col">
           ${LAB_RESEARCHES.map((lab) => {
@@ -695,15 +718,15 @@ export class BastionApp {
             if (activeJob) {
               const rem = Math.max(0, Math.ceil(activeJob.durationSec - (Date.now() - activeJob.startedAt) / 1000));
               actionHtml = `
-                <button class="baked-btn baked-btn-accent" style="min-width:96px;font-size:10px;" data-lab-speedup="${lab.id}">
+                <button class="baked-btn baked-btn-accent" style="min-width:104px;font-size:12px;" data-lab-speedup="${lab.id}">
                   ⚡ ${formatDuration(rem)}<br/>${this.save.removeAdsOwned ? 'Finish Now' : 'Ad: Finish'}
                 </button>
               `;
             } else if (isMax) {
-              actionHtml = `<button class="baked-btn" disabled style="min-width:86px;font-size:10px;">MAXED</button>`;
+              actionHtml = `<button class="baked-btn" disabled style="min-width:92px;font-size:12px;">MAXED</button>`;
             } else {
               actionHtml = `
-                <button class="baked-btn" style="min-width:94px;font-size:10px;" data-lab-start="${lab.id}" ${canStart ? '' : 'disabled'}>
+                <button class="baked-btn" style="min-width:102px;font-size:12px;" data-lab-start="${lab.id}" ${canStart ? '' : 'disabled'}>
                   ⚙ ${formatNumber(cost)}<br/>⏱ ${formatDuration(dur)}
                 </button>
               `;
@@ -714,7 +737,7 @@ export class BastionApp {
                 <img class="upg-icon" src="./assets/icons/stat_${lab.iconIndex}.png" alt="" />
                 <div class="meta-text">
                   <div class="upg-name">${lab.name} <span style="color:var(--accent-cyan)">Lv ${lv}/${lab.maxLevel}</span></div>
-                  <div style="font-size:10px;font-weight:800;color:var(--accent-green);">${lab.effectText(lv)}</div>
+                  <div style="font-size:12px;font-weight:900;color:var(--accent-green);">${lab.effectText(lv)}</div>
                   <p class="meta-desc">${lab.description}</p>
                 </div>
                 ${actionHtml}
@@ -741,7 +764,7 @@ export class BastionApp {
                   <div class="upg-name">${sw.name} <span style="color:var(--accent-amber)">${lv > 0 ? `Lv ${lv}` : 'LOCKED'}</span></div>
                   <p class="meta-desc">${sw.description} ${lv === 0 ? `(Auto-unlocks at Wave ${sw.unlockWave} or craft with Blueprints.)` : ''}</p>
                 </div>
-                <button class="baked-btn baked-btn-accent" style="min-width:92px;font-size:10px;" data-sw-upg="${sw.id}" ${canAfford ? '' : 'disabled'}>
+                <button class="baked-btn baked-btn-accent" style="min-width:98px;font-size:12px;" data-sw-upg="${sw.id}" ${canAfford ? '' : 'disabled'}>
                   ${lv === 0 ? 'UNLOCK' : 'UPGRADE'}<br/>${cost} BP
                 </button>
               </div>
@@ -762,12 +785,12 @@ export class BastionApp {
             const bestW = this.save.bestWavePerTier[b.tier] || 1;
             return `
               <div class="baked-card meta-row-card">
-                <div class="tier-hex" style="width:34px;height:34px;font-size:10px;">T${b.tier}</div>
+                <div class="tier-hex" style="width:40px;height:40px;font-size:12px;">T${b.tier}</div>
                 <div class="meta-text">
                   <div class="upg-name">${b.name} <span style="color:var(--accent-amber)">${b.coinMultiplier}x Coins</span></div>
                   <p class="meta-desc">${b.subtitle}. ${unlocked ? `Best Wave here: ${bestW}.` : `Reach Wave ${b.unlockWave} to unlock.`}</p>
                 </div>
-                <button class="baked-btn ${active ? 'baked-btn-accent' : ''}" style="min-width:84px;font-size:10px;" data-tier-sel="${b.tier}" ${!unlocked || active ? 'disabled' : ''}>
+                <button class="baked-btn ${active ? 'baked-btn-accent' : ''}" style="min-width:92px;font-size:12px;" data-tier-sel="${b.tier}" ${!unlocked || active ? 'disabled' : ''}>
                   ${active ? 'ACTIVE' : unlocked ? 'DEPLOY' : `W${b.unlockWave}`}
                 </button>
               </div>
@@ -1196,11 +1219,11 @@ export class BastionApp {
               <div class="meta-text">
                 <div class="upg-name">${a.title}</div>
                 <p class="meta-desc">${a.description} (${formatNumber(Math.min(cur, a.target))}/${formatNumber(a.target)})</p>
-                <div style="font-size:10px;font-weight:800;margin-top:2px;">
+                <div style="font-size:12px;font-weight:900;margin-top:3px;">
                   <span class="coin-val">⚙ +${a.rewardCoins}</span> • <span class="bp-val">💠 +${a.rewardBlueprints} BP</span>
                 </div>
               </div>
-              <button class="baked-btn ${done && !claimed ? 'baked-btn-accent' : ''}" style="min-width:78px;font-size:10px;" data-ach-claim="${a.id}" ${!done || claimed ? 'disabled' : ''}>
+              <button class="baked-btn ${done && !claimed ? 'baked-btn-accent' : ''}" style="min-width:86px;font-size:12px;" data-ach-claim="${a.id}" ${!done || claimed ? 'disabled' : ''}>
                 ${claimed ? 'DONE' : done ? 'CLAIM' : `${Math.floor((Math.min(cur, a.target) / a.target) * 100)}%`}
               </button>
             </div>
@@ -1287,6 +1310,10 @@ export class BastionApp {
         </div>
 
         <div class="modal-actions">
+          <button class="baked-btn baked-btn-accent" id="btn-replay-intro">🎬 Replay Intro (VO)</button>
+        </div>
+
+        <div class="modal-actions">
           <button class="baked-btn" id="btn-end-run">End Current Run</button>
           <button class="baked-btn" id="btn-reset-save" style="filter:hue-rotate(150deg);">Reset Save</button>
         </div>
@@ -1357,6 +1384,13 @@ export class BastionApp {
     document.getElementById('btn-rate')!.onclick = () => nativeService.openRatePage();
     document.getElementById('btn-share')!.onclick = () => nativeService.shareGame(this.save.stats.highestWave);
     document.getElementById('btn-about')!.onclick = () => this.openAboutModal();
+    document.getElementById('btn-replay-intro')!.onclick = async () => {
+      audioEngine.unlock();
+      this.closeModal();
+      this.engine.paused = true;
+      await playCinematicIntro(this.atlas, this.save.settings.muted, this.save.settings.sfxVolume);
+      this.engine.paused = false;
+    };
     document.getElementById('btn-end-run')!.onclick = () => {
       this.closeModal();
       this.engine.triggerEndRun();

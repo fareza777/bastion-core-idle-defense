@@ -1,0 +1,27 @@
+{
+  "totalDurationSec": 31.294,
+  "voice": "en-US-ChristopherNeural",
+  "scenes": [
+    {
+      "id": "scene1",
+      "tag": "SECTOR 07 // PERIMETER ALERT",
+      "text": "Command alert. Rogue mechanized divisions have breached the outer ridge. Sector Seven is under siege.",
+      "startSec": 0.25,
+      "endSec": 9.604
+    },
+    {
+      "id": "scene2",
+      "tag": "BASTION CORE // SYSTEMS ONLINE",
+      "text": "Activating Bastion Core. Automated twin cannons online. Energy shield dome stabilized. Defense drones standing by.",
+      "startSec": 9.604,
+      "endSec": 21.55
+    },
+    {
+      "id": "scene3",
+      "tag": "DEFENSE PROTOCOL // HOLD THE LINE",
+      "text": "Colossal dreadnoughts strike every ten waves. Upgrade your arsenal, evolve your fortress, and hold the line, Commander.",
+      "startSec": 21.55,
+      "endSec": 31.294
+    }
+  ]
+}
